@@ -10,6 +10,13 @@ Sendbird, and PubNub sell you both a message bus and a second, parallel user sys
 in sync with your real one; dotwire refuses the second half of that bargain so a host never
 has to reconcile two sources of truth for who its users are.
 
+dotwire is also **compliance-first**. Every admin and compliance action lands in a
+hash-chained, tamper-evident audit log, and legal holds, retention, redaction, account erasure
+and DSAR export ship in the free build, where many chat vendors sell them as an Enterprise
+tier. That is the positioning dotwire leads with: compliance-ready, never "compliant" — the
+controls are dotwire's, certification stays with the host's deployment (see COMPLIANCE.md,
+"Ready, not certified").
+
 The primary audience is a host application — typically a SaaS backend — that wants embedded
 chat without a recurring vendor bill and without standing up (or federating with) its own
 user database. Secondary uses exist and are supported, though intentionally not optimized
@@ -31,6 +38,12 @@ chat but don't want to pay a vendor's per-MAU bill or maintain a second, shadow 
 just to satisfy a chat vendor's identity model. Because dotwire trusts host-minted JWTs and
 owns no identity of its own, integration is a matter of pointing dotwire at a signing key,
 not migrating or duplicating user records.
+
+The sharpest fit within that audience is regulated SaaS — health, finance, legal, HR — where
+chat has to answer to an auditor, and where the alternatives put legal holds, retention, and
+export behind an Enterprise tier or leave them to the host. When a design choice trades
+general-purpose convenience against auditability, auditability wins, within the scale contract
+below and without adding anything to the out-of-scope list.
 
 The secondary audience is agent harnesses that need an observable message bus with humans in
 the loop — for example, routing agent-to-agent traffic through rooms a human operator can
@@ -59,18 +72,7 @@ ARCHITECTURE.md is made against this ceiling, not against Discord's.
 
 ## Design pillars
 
-1. **Host-owned identity.** dotwire keeps no user table of its own; it verifies JWTs the host
-   already mints and authorizes against membership and role tables it manages. The payoff is
-   integration effort measured in an afternoon, not a migration project — there is no user
-   data to import, sync, or reconcile because dotwire never owned any.
-
-2. **Plug and play.** One binary, one config flag (`all` by default) runs the whole system on
-   a single compose file, with no federation to configure and no second cluster to stand up
-   for a small deployment. The same binary scales up later by flipping the role flag
-   (`api` / `gateway`) rather than by adopting a different deployment model — small and large
-   deployments are the same software, not a "starter" and a "real" edition.
-
-3. **Compliance-grade auditability.** The audit log is append-only and hash-chained, so
+1. **Compliance-grade auditability.** The audit log is append-only and hash-chained, so
    tampering is detectable rather than merely discouraged. Reading the audit log is itself
    logged, so "who looked at the audit trail" is answerable. Audit access is deliberately not
    room access — an auditor role can prove what happened without being able to read live
@@ -78,6 +80,17 @@ ARCHITECTURE.md is made against this ceiling, not against Discord's.
    Postgres and the NATS stream store, so a stolen disk or a leaked `pg_dump` doesn't hand
    over plaintext. These exist because "compliance-ready" is a claim dotwire wants to be able
    to make honestly, not retrofit later.
+
+2. **Host-owned identity.** dotwire keeps no user table of its own; it verifies JWTs the host
+   already mints and authorizes against membership and role tables it manages. The payoff is
+   integration effort measured in an afternoon, not a migration project — there is no user
+   data to import, sync, or reconcile because dotwire never owned any.
+
+3. **Plug and play.** One binary, one config flag (`all` by default) runs the whole system on
+   a single compose file, with no federation to configure and no second cluster to stand up
+   for a small deployment. The same binary scales up later by flipping the role flag
+   (`api` / `gateway`) rather than by adopting a different deployment model — small and large
+   deployments are the same software, not a "starter" and a "real" edition.
 
 4. **Scarce-dimension honesty.** In a chat system, ingest is cheap and fanout/concurrency are
    where systems bleed — most connections are idle at any instant, but every one of them costs

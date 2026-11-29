@@ -12,7 +12,9 @@
 
 **[Key highlights](#key-highlights) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Official SDKs](#official-sdks) · [Docs](#docs) · [Contributing](#contributing) · [License](#license)**
 
-dotwire is a free, open-source chat layer you embed in your own application. Your app keeps owning its users and signs the JWTs; dotwire verifies them and handles realtime delivery, message persistence and ordering, and a tamper-evident audit log. It ships APIs and SDKs, not a chat UI, so you build the interface your product needs.
+dotwire is a compliance-first, self-hosted chat backend. You embed it in your own application: your app keeps owning its users and signs the JWTs, and dotwire verifies them and handles realtime delivery, message persistence and ordering. Every admin and compliance action lands in a hash-chained, tamper-evident audit log, and legal holds, retention, redaction, account erasure and DSAR export ship in the free, Apache-2.0 build, where many chat vendors sell them as an Enterprise tier. It ships APIs and SDKs, not a chat UI, so you build the interface your product needs.
+
+dotwire is compliance-ready, not certified: it gives you the technical controls, and certification attaches to your deployment and organization. [COMPLIANCE.md](COMPLIANCE.md) maps each control to SOC 2, ISO 27001, HIPAA, GDPR and more, with its limitations, and the [compliance comparison](https://dotwire.pasztormark.dev/docs/concepts/compliance-comparison) sets it against Stream, Sendbird, Matrix, Mattermost and others.
 
 > **Early release (v0.6).** APIs and deployment guidance may still change, and dotwire isn't used in production yet, so evaluate it carefully before relying on it. Feedback and issues are welcome.
 
@@ -35,13 +37,13 @@ The whole stack (dotwire, Postgres + TimescaleDB, NATS JetStream, Next.js, Caddy
 
 ![Key highlights: what it does](docs/banners/key-highlights.png)
 
-* **Native AOT:** Compiled ahead-of-time with .NET 10 Native AOT into a standalone binary.
-* **Stateless Host-Owned Identity:** Authenticates via host-signed RS256 JWTs with authoritative database role cross-checks. dotwire owns zero user tables.
-* **Decoupled Persistence Pipeline:** Client send acknowledgements (`202 Accepted`) confirm NATS JetStream persistence, independently of background TimescaleDB batch ingestion.
-* **Shard-Key Discipline:** Hot-path queries include `room_id`; TimescaleDB hypertables support time-based retention through chunk drops.
-* **Envelope Encryption at Rest:** Payloads are encrypted with AES-256-GCM (`nonce(12) ‖ ciphertext ‖ tag(16)`) at the gateway before publishing to JetStream or writing to disk. Key IDs travel alongside envelopes for zero-downtime key rotation.
 * **Tamper-Evident Audit Chain:** Append-only compliance log hash-chained with SHA-256, anchored by periodic checkpoints, verifiable via `GET /audit/verify`, and protected with database-level revoked grants and guard triggers.
 * **Compliance Surface:** Redaction, emergency deletion, legal holds, account erasure with optional erasure notices, DSAR export, an opt-in access log of member live windows and history reads, and configurable retention (Postgres chunk drops + JetStream `MaxAge`) via the admin API and both host SDKs. Settings are in [Compliance settings](#compliance-settings).
+* **Envelope Encryption at Rest:** Payloads are encrypted with AES-256-GCM (`nonce(12) ‖ ciphertext ‖ tag(16)`) at the gateway before publishing to JetStream or writing to disk. Key IDs travel alongside envelopes for zero-downtime key rotation.
+* **Stateless Host-Owned Identity:** Authenticates via host-signed RS256 JWTs with authoritative database role cross-checks. dotwire owns zero user tables.
+* **Native AOT:** Compiled ahead-of-time with .NET 10 Native AOT into a standalone binary.
+* **Decoupled Persistence Pipeline:** Client send acknowledgements (`202 Accepted`) confirm NATS JetStream persistence, independently of background TimescaleDB batch ingestion.
+* **Shard-Key Discipline:** Hot-path queries include `room_id`; TimescaleDB hypertables support time-based retention through chunk drops.
 * **Webhooks & SSE:** Optional presend/postsend webhook call-outs for host-side moderation, and a resumable Server-Sent Events read path alongside SignalR.
 * **Per-Node Rate Limiting:** In-process token-bucket limits on send, read, admin, and hub routes — no external dependency.
 * **OpenTelemetry Observability:** OTLP metrics for the send path, fanout, auth lookups, JetStream lag and database pools, opt-in traces scrubbed to an allowlist of tags (no ids, SQL, or content), and an optional Grafana overlay with a provisioned dashboard. See [Metrics](#metrics) and [Tracing](#tracing).
