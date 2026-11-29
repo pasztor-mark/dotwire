@@ -14,7 +14,7 @@
 
 dotwire is a compliance-first, self-hosted chat backend. You embed it in your own application: your app keeps owning its users and signs the JWTs, and dotwire verifies them and handles realtime delivery, message persistence and ordering. Every admin and compliance action lands in a hash-chained, tamper-evident audit log, and legal holds, retention, redaction, account erasure and DSAR export ship in the free, Apache-2.0 build, where many chat vendors sell them as an Enterprise tier. It ships APIs and SDKs, not a chat UI, so you build the interface your product needs.
 
-dotwire is compliance-ready, not certified: it gives you the technical controls, and certification attaches to your deployment and organization. [COMPLIANCE.md](COMPLIANCE.md) maps each control to SOC 2, ISO 27001, HIPAA, GDPR and more, with its limitations, and the [compliance comparison](https://dotwire.pasztormark.dev/docs/concepts/compliance-comparison) sets it against Stream, Sendbird, Matrix, Mattermost and others.
+dotwire is compliance-ready, not certified: it gives you the technical controls, and certification attaches to your deployment and organization. [COMPLIANCE.md](COMPLIANCE.md) maps each control to SOC 2, ISO 27001, HIPAA, GDPR and more, with its limitations, and the [compliance comparison](https://dotwire.dev/docs/concepts/compliance-comparison) sets it against Stream, Sendbird, Matrix, Mattermost and others.
 
 > **Early release (v0.6).** APIs and deployment guidance may still change, and dotwire isn't used in production yet, so evaluate it carefully before relying on it. Feedback and issues are welcome.
 
@@ -23,7 +23,7 @@ dotwire is compliance-ready, not certified: it gives you the technical controls,
 
 <img width="3200" height="480" alt="section-0-demo" src="https://github.com/user-attachments/assets/5521ccd2-2dab-4d60-851e-136f60c9f47b" />
 
-Try [dotwire in your browser](https://demo.dotwire.pasztormark.dev) (Next.js +
+Try [dotwire in your browser](https://demo.dotwire.dev) (Next.js +
 `@dotwire/react`). Pass a Turnstile check, get a random name, create a private room, and share
 the invite code with a friend or a second tab. You get realtime messages, typing indicators,
 presence, and a live panel of dotwire's own OpenTelemetry metrics (msg/s, p50/p99 send latency,
@@ -128,7 +128,7 @@ Follow the [`@dotwire/host`](packages/host/README.md) and [`@dotwire/client`](pa
 
 Open-loop load, with latency measured from the intended send time. dotwire acks once JetStream accepts a message; Tinode acks after a disk flush. At 5,000-member rooms, fanout is even.
 
-[![Benchmark DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24406317.svg)](https://doi.org/10.5281/zenodo.24406317) Methodology, raw data and notebook: [dw-benchmarks](https://github.com/pasztor-mark/dw-benchmarks) · [full results](https://dotwire.pasztormark.dev/docs/benchmarks)
+[![Benchmark DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24406317.svg)](https://doi.org/10.5281/zenodo.24406317) Methodology, raw data and notebook: [dw-benchmarks](https://github.com/pasztor-mark/dw-benchmarks) · [full results](https://dotwire.dev/docs/benchmarks)
 
 ---
 
@@ -160,7 +160,7 @@ Compliance methods, present in both host SDKs (the .NET names carry an `Async` s
 
 ![Docs: all of the above, but for nerds and agents](docs/banners/docs.png)
 
-Browse the full docs site at [https://dotwire.pasztormark.dev/docs](https://dotwire.pasztormark.dev/docs).
+Browse the full docs site at [https://dotwire.dev/docs](https://dotwire.dev/docs).
 
 The architecture is governed by normative contracts:
 
@@ -180,7 +180,7 @@ Upgrading? See **[UPGRADING.md](UPGRADING.md)** (0.5 to 0.6 has one technically 
 
 Issues, bug reports, and pull requests are welcome. dotwire is early, so feedback from real integration attempts is the most useful contribution of all.
 
-See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the conventions to follow, how to build and test locally, and the pull request checklist. Report security issues privately as described in **[SECURITY.md](SECURITY.md)**, and follow the **[Code of Conduct](CODE_OF_CONDUCT.md)**.
+See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the conventions to follow, how to build and test locally, and the pull request checklist. Report security issues privately as described in **[SECURITY.md](SECURITY.md)**, and follow the **[Code of Conduct](CODE_OF_CONDUCT.md)**. For anything else, email [info@dotwire.dev](mailto:info@dotwire.dev).
 
 ---
 
