@@ -1,4 +1,5 @@
-<img width="3200" height="1440" alt="hero" src="https://github.com/user-attachments/assets/c6b7161b-8e0a-48ab-bb2c-a83d6ed2719d" />
+<img width="3200" height="1440" alt="Hero - Compliance" src="https://github.com/user-attachments/assets/aa8fd60b-ccf1-4952-a4e0-8684f2fad3e6" />
+
 
 
 [![.NET 10](https://img.shields.io/badge/.NET-10.0%20Native%20AOT-512BD4?style=flat&logo=dotnet)](https://dotnet.microsoft.com/)
