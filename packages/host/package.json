@@ -23,7 +23,7 @@
   ],
   "sideEffects": false,
   "engines": {
-    "node": ">=22"
+    "node": ">=24.8.0"
   },
   "scripts": {
     "build": "tsup",
@@ -38,11 +38,9 @@
   ],
   "license": "Apache-2.0",
   "type": "module",
-  "dependencies": {
-    "jose": "^6.2.18"
-  },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
+    "jose": "^6.2.19",
     "tsup": "^9.0.0",
     "typescript": "^5.8.0"
   }

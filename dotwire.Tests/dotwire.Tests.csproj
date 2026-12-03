@@ -23,6 +23,7 @@
 
     <ItemGroup>
       <None Include="Fixtures\audit-chain.json" CopyToOutputDirectory="PreserveNewest" />
+        <None Include="Fixtures\pq-vectors.*.json" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
     <ItemGroup>

@@ -2,6 +2,7 @@ export type DotwireRole = 'member' | 'auditor' | 'admin';
 
 export interface DotwireHostConfig {
   baseUrl: string;
+  realtimeUrl?: string;
   issuer: string;
   audience?: string;
   keyId: string;
@@ -11,10 +12,8 @@ export interface DotwireHostConfig {
   /** jose-style duration string (e.g. "15m"), passed straight through to `SignJWT#setExpirationTime`. */
   defaultTokenTtl?: string;
   requestTimeoutMs?: number;
-  /** HMAC-SHA256 secret used to verify `X-Dotwire-Signature` on incoming webhook calls. */
+  /** b64 at least 32 random bytes, same value as Dotwire:Webhooks:Secret*/
   webhookSecret?: string;
-  allowUnsignedWebhooks?: boolean;
-  allowLegacyWebhookSignatures?: boolean;
   webhookToleranceSeconds?: number;
   maxWebhookBodyBytes?: number;
   roleCacheTtlMs?: number;
@@ -38,7 +37,9 @@ export interface MintTokenOptions {
   ttl?: string;
   actor?: string;
 }
-
+export interface WebhookHeaders {
+  timestamp?: string | null;
+}
 export interface PresendContext {
   roomId: string;
   content: string;
@@ -292,7 +293,8 @@ export interface ClientSendResult {
 /** Result of the two webhook handlers' body-based variants. */
 export interface WebhookResult {
   status: number;
-  body: { allow: boolean; content?: string; reason?: string } | { error: string } | Record<string, never>;
+  contentType: string;
+  body: Uint8Array;
 }
 
 export interface ComplianceSettings {
