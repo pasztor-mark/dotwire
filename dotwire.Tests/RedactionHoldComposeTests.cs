@@ -304,6 +304,7 @@ public sealed class RedactionHoldComposeTests : IAsyncDisposable
             b.UseSetting("Nats:ErasureNoticesSubject", $"dotwire.erasures.t{id}");
             b.UseSetting("Nats:ErasureNoticesConsumer", $"erasure-notifier-t{id}");
             b.UseSetting("Dotwire:Webhooks:Erasure:Url", url);
+            b.UseSetting("Dotwire:Webhooks:Secret", TestWebhooks.Secret);
         });
         _ = noticed.Services;
         var (room, member, seq) = await SendAsync(noticed);
@@ -451,6 +452,7 @@ public sealed class RedactionHoldComposeTests : IAsyncDisposable
             b.UseSetting("Nats:ErasureNoticesSubject", $"dotwire.erasures.t{id}");
             b.UseSetting("Nats:ErasureNoticesConsumer", $"erasure-notifier-t{id}");
             b.UseSetting("Dotwire:Webhooks:Erasure:Url", "http://127.0.0.1:9/webhook");
+            b.UseSetting("Dotwire:Webhooks:Secret", TestWebhooks.Secret);
             b.ConfigureTestServices(s => s.AddSingleton<ErasureNoticePublisher>(sp => new FailOnceNoticePublisher(
                 sp.GetRequiredService<INatsJSContext>(),
                 sp.GetRequiredService<IOptions<NatsOptions>>(),

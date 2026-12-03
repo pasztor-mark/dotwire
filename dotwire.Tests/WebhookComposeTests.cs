@@ -54,6 +54,7 @@ public class WebhookComposeTests
 
         var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
         {
+            b.UseSetting("Dotwire:Webhooks:Secret", TestWebhooks.Secret);
             b.WithoutErasureWorker();
             b.UseSetting("ConnectionStrings:PostgresMigrator",
                 $"Host=127.0.0.1;Port=5432;Database=dotwire;Username=dotwire;Password={pgPassword}");
@@ -243,9 +244,9 @@ public class WebhookComposeTests
         byte[]? capturedBody = null;
         await using var stub = new StubWebhookServer(req =>
         {
-            capturedSignature = req.Headers["X-Dotwire-Signature"];
+            capturedSignature = req.Raw.Headers["X-Dotwire-Signature"];
             using var ms = new MemoryStream();
-            req.InputStream.CopyTo(ms);
+            req.Raw.InputStream.CopyTo(ms);
             capturedBody = ms.ToArray();
             return (200, """{"allow":true}""");
         });
@@ -304,7 +305,7 @@ public class WebhookComposeTests
         await using var stub = new StubWebhookServer(req =>
         {
             using var ms = new MemoryStream();
-            req.InputStream.CopyTo(ms);
+            req.Raw.InputStream.CopyTo(ms);
             var payload = System.Text.Json.JsonSerializer.Deserialize(ms.ToArray(), DotwireJsonContext.Default.PostSendWebhookRequest);
             if (payload is not null)
                 received.TrySetResult(payload);
@@ -464,8 +465,8 @@ public class WebhookComposeTests
             await using var stub = new StubWebhookServer(req =>
             {
                 using var ms = new MemoryStream();
-                req.InputStream.CopyTo(ms);
-                received.TrySetResult((req.Headers["X-Dotwire-Signature-V2"], req.Headers["X-Dotwire-Timestamp"], ms.ToArray()));
+                req.Raw.InputStream.CopyTo(ms);
+                received.TrySetResult((req.Raw.Headers["X-Dotwire-Signature-V2"], req.Raw.Headers["X-Dotwire-Timestamp"], ms.ToArray()));
                 return (200, "{}");
             });
             await using var factory = BuildFactory(s =>
@@ -511,7 +512,7 @@ public class WebhookComposeTests
             await using var stub = new StubWebhookServer(req =>
             {
                 using var ms = new MemoryStream();
-                req.InputStream.CopyTo(ms);
+                req.Raw.InputStream.CopyTo(ms);
                 bodies.Enqueue(ms.ToArray());
                 if (bodies.Count == 1)
                     return (500, "{}");
@@ -567,17 +568,17 @@ public class WebhookComposeTests
             await DeleteStreamQuietlyAsync(iso.Stream);
         }
     }
-
+    public sealed record StubRequest(HttpListenerRequest Raw, byte[]? Json);
     private sealed class StubWebhookServer : IAsyncDisposable
     {
         private readonly HttpListener _listener = new();
-        private readonly Func<HttpListenerRequest, (int Status, string Body)> _handler;
+        private readonly Func<StubRequest, (int Status, string Body)> _handler;
         private readonly CancellationTokenSource _cts = new();
         private readonly Task _loop;
 
         public string Url { get; }
 
-        public StubWebhookServer(Func<HttpListenerRequest, (int Status, string Body)> handler)
+        public StubWebhookServer(Func<StubRequest, (int Status, string Body)> handler)
         {
             _handler = handler;
             var port = GetFreePort();
@@ -605,10 +606,20 @@ public class WebhookComposeTests
                 {
                     try
                     {
-                        var (status, body) = _handler(ctx.Request);
-                        ctx.Response.StatusCode = status;
-                        ctx.Response.ContentType = "application/json";
+                        using var ms = new MemoryStream();
+                        ctx.Request.InputStream.CopyTo(ms);
+                        var envelope = ms.ToArray();
+                        var eventName = ctx.Request.Headers["X-Dotwire-Event"] ?? "";
+                        var timestamp = long.Parse(ctx.Request.Headers["X-Dotwire-Timestamp"] ?? "0");
+                        var json = WebhookEnvelope.OpenRequest(TestWebhooks.SecretBytes, eventName, timestamp, envelope);
+
+                        var (status, body) = _handler(new StubRequest(ctx.Request, json));
                         var bytes = Encoding.UTF8.GetBytes(body);
+                        if (eventName == "presend" && status == 200 && json is not null)
+                            bytes = WebhookEnvelope.SealReply(TestWebhooks.SecretBytes, timestamp, WebhookEnvelope.SaltOf(envelope), bytes);
+
+                        ctx.Response.StatusCode = status;
+                        ctx.Response.ContentType = "application/octet-stream";
                         ctx.Response.ContentLength64 = bytes.Length;
                         ctx.Response.OutputStream.Write(bytes);
                         ctx.Response.Close();

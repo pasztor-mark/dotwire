@@ -1,6 +1,3 @@
-using System.Net.Http.Json;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using Dotwire.Api;
 using Dotwire.Configuration;
@@ -30,9 +27,8 @@ public sealed class PresendWebhookClient(IHttpClientFactory httpClientFactory, I
 {
     public const string HttpClientName = "dotwire-webhooks";
     public const long MaxResponseBytes = 1024 * 1024;
+    public const string EventHeader = "X-Dotwire-Event";
     public const string TimestampHeader = "X-Dotwire-Timestamp";
-    public const string SignatureHeader = "X-Dotwire-Signature";
-    public const string SignatureV2Header = "X-Dotwire-Signature-V2";
 
     public bool IsConfigured => !string.IsNullOrEmpty(options.Value.Presend.Url);
 
@@ -44,25 +40,36 @@ public sealed class PresendWebhookClient(IHttpClientFactory httpClientFactory, I
 
         var request = new PresendWebhookRequest(roomId, senderId, content, time, source);
         var body = JsonSerializer.SerializeToUtf8Bytes(request, DotwireJsonContext.Default.PresendWebhookRequest);
-
+        var secret = WebhookEnvelope.DecodeSecret(options.Value.Secret, WebhookUrlRules.SecretSetting);
         try
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(TimeSpan.FromMilliseconds(presend.TimeoutMs));
 
-            using var httpRequest = BuildRequest(presend.Url, body, "presend");
-            SignIfConfigured(httpRequest, body, options.Value.Secret, DateTimeOffset.UtcNow);
+            using var httpRequest = BuildSealedRequest(
+                presend.Url, "presend", body, secret, DateTimeOffset.UtcNow, out var salt, out var timestamp);
             var client = httpClientFactory.CreateClient(HttpClientName);
             using var response = await client.SendAsync(httpRequest, cts.Token);
 
             if (response.StatusCode != System.Net.HttpStatusCode.OK)
                 return Unavailable(presend, "non-200 response from presend webhook", content);
 
-            var responseBody = await response.Content.ReadFromJsonAsync(
-                DotwireJsonContext.Default.PresendWebhookResponse, cts.Token);
+            var sealedReply = await response.Content.ReadAsByteArrayAsync(cts.Token);
+            var json = WebhookEnvelope.OpenReply(secret, timestamp, salt, sealedReply);
+            if (json is null)
+                return Unavailable(presend, "presend webhook reply is not sealed for this request", content);
+
+            PresendWebhookResponse? responseBody;
+            try
+            {
+                responseBody = JsonSerializer.Deserialize(json, DotwireJsonContext.Default.PresendWebhookResponse);
+            }
+            catch (JsonException)
+            {
+                responseBody = null;
+            }
             if (responseBody is null)
                 return Unavailable(presend, "unparseable presend webhook response", content);
-
             if (!responseBody.Allow)
             {
                 metrics.PresendResult("rejected");
@@ -98,35 +105,18 @@ public sealed class PresendWebhookClient(IHttpClientFactory httpClientFactory, I
         return new PresendVerdict(PresendOutcome.Unavailable, Reason: reason);
     }
 
-    internal static HttpRequestMessage BuildRequest(string url, byte[] body, string eventName)
+    internal static HttpRequestMessage BuildSealedRequest(
+        string url, string eventName, ReadOnlySpan<byte> json, byte[] secret, DateTimeOffset now,
+        out byte[] salt, out long timestamp)
     {
-        var request = new HttpRequestMessage(HttpMethod.Post, url)
-        {
-            Content = new ByteArrayContent(body),
-        };
-        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
-        request.Headers.Add("X-Dotwire-Event", eventName);
+        timestamp = now.ToUnixTimeSeconds();
+        var envelope = WebhookEnvelope.SealRequest(secret, eventName, timestamp, json);
+        salt = WebhookEnvelope.SaltOf(envelope);
+
+        var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = new ByteArrayContent(envelope) };
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+        request.Headers.Add(EventHeader, eventName);
+        request.Headers.Add(TimestampHeader, timestamp.ToString(System.Globalization.CultureInfo.InvariantCulture));
         return request;
-    }
-
-    internal static void SignIfConfigured(HttpRequestMessage request, byte[] body, string? secret, DateTimeOffset now)
-    {
-        if (string.IsNullOrEmpty(secret))
-            return;
-
-        var key = Encoding.UTF8.GetBytes(secret);
-        var timestamp = now.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
-        request.Headers.Add(TimestampHeader, timestamp);
-        request.Headers.Add(SignatureHeader, $"sha256={Convert.ToHexStringLower(HMACSHA256.HashData(key, body))}");
-        request.Headers.Add(SignatureV2Header, $"sha256={Convert.ToHexStringLower(HMACSHA256.HashData(key, TimestampedPayload(timestamp, body)))}");
-    }
-
-    public static byte[] TimestampedPayload(string timestamp, byte[] body)
-    {
-        var prefix = Encoding.UTF8.GetBytes(timestamp + ".");
-        var payload = new byte[prefix.Length + body.Length];
-        prefix.CopyTo(payload, 0);
-        body.CopyTo(payload, prefix.Length);
-        return payload;
     }
 }

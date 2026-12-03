@@ -23,10 +23,47 @@ using Xunit;
 
 namespace dotwire.Tests;
 
-public class RealtimeSecurityTests(WebApplicationFactory<Program> factory) : IClassFixture<WebApplicationFactory<Program>>
+public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
+    : IClassFixture<WebApplicationFactory<Program>>
 {
-    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+    private static void NoSweep(Microsoft.AspNetCore.Hosting.IWebHostBuilder b) =>
+        b.UseSetting("Dotwire:MembershipSweepSeconds", "0");
 
+    [Fact]
+    public async Task HubSend_AfterDemotion_IsForbiddenOnTheNextSend()
+    {
+        var room = Guid.NewGuid();
+        var store = MemberStore(room);
+        var app = HubSendApp(store, configure: NoSweep);
+        await using var connection = await Subscribed(app, room);
+
+        store.Roles["u1"] = "auditor";
+
+        var ex = await Assert.ThrowsAsync<HubException>(() =>
+            connection.InvokeAsync<SendMessageResponse>("Send", room, "hi", null, Ct));
+        Assert.Contains("Forbidden", ex.Message);
+    }
+
+    [Fact]
+    public async Task HubSend_AfterRemoval_IsForbiddenOnTheNextSend()
+    {
+        var room = Guid.NewGuid();
+        var store = MemberStore(room);
+        var app = HubSendApp(store, configure: NoSweep);
+        await using var connection = await Subscribed(app, room);
+
+        store.Members.TryRemove((room, "u1"), out _);
+
+        var ex = await Assert.ThrowsAsync<HubException>(() =>
+            connection.InvokeAsync<SendMessageResponse>("Send", room, "hi", null, Ct));
+        Assert.Contains("Forbidden", ex.Message);
+    }
+
+    [Fact]
+    public void HubSend_IsOnByDefault() => Assert.True(new DotwireOptions().HubSend.Enabled);
+    
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+    
     private static HubConnection Connect(WebApplicationFactory<Program> app, string token) =>
         new HubConnectionBuilder()
             .WithUrl(new Uri(app.Server.BaseAddress, "/hub/rooms"), options =>
@@ -115,7 +152,9 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory) : ICl
         });
 
         Assert.Equal(1, app.Services.GetRequiredService<UserConnectionLimiter>().CountFor("u1"));
-        Assert.Equal(1, capture.Sum("dotwire.rejections", ("transport", "hub"), ("reason", "too_many_connections"), ("operation", "connect")));
+        Assert.Equal(1,
+            capture.Sum("dotwire.rejections", ("transport", "hub"), ("reason", "too_many_connections"),
+                ("operation", "connect")));
     }
 
     [Fact]
@@ -138,7 +177,8 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory) : ICl
     }
 
     private WebApplicationFactory<Program> HubSendApp(
-        FakeAccessStore store, bool enabled = true, Action<Microsoft.AspNetCore.Hosting.IWebHostBuilder>? configure = null) =>
+        FakeAccessStore store, bool enabled = true,
+        Action<Microsoft.AspNetCore.Hosting.IWebHostBuilder>? configure = null) =>
         OfflineApp.Create(factory, store, b =>
         {
             b.UseSetting("Dotwire:HubSend:Enabled", enabled ? "true" : "false");
@@ -152,7 +192,8 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory) : ICl
         b.UseSetting("Dotwire:RateLimits:Send:PeriodSeconds", "3600");
     }
 
-    private static async Task<HubConnection> Subscribed(WebApplicationFactory<Program> app, Guid room, string sub = "u1")
+    private static async Task<HubConnection> Subscribed(WebApplicationFactory<Program> app, Guid room,
+        string sub = "u1")
     {
         var connection = Connect(app, TestTokens.Mint(sub));
         await connection.StartAsync(Ct);
@@ -199,7 +240,10 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory) : ICl
     public async Task HubSend_AfterRevoke_IsForbidden()
     {
         var room = Guid.NewGuid();
-        var app = HubSendApp(MemberStore(room));
+        var app = HubSendApp(MemberStore(room), true, b =>
+        {
+            b.UseSetting("Dotwire:Webhooks:Secret", TestWebhooks.Secret);
+        });
         await using var connection = await Subscribed(app, room);
 
         app.Services.GetRequiredService<RoomInterestManager>().Revoke(room, "u1");
@@ -242,7 +286,11 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory) : ICl
     {
         var room = Guid.NewGuid();
         var app = HubSendApp(MemberStore(room), configure: b =>
-            b.UseSetting("Dotwire:Webhooks:Presend:Url", "http://127.0.0.1:1/presend"));
+        {
+            b.UseSetting("Dotwire:Webhooks:Presend:Url", "http://127.0.0.1:1/presend");
+            b.UseSetting("Dotwire:Webhooks:Secret", TestWebhooks.Secret);
+        });
+        
         await using var connection = await Subscribed(app, room);
 
         var ex = await Assert.ThrowsAsync<HubException>(() =>
@@ -333,7 +381,9 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory) : ICl
         var response = await client.GetAsync($"/rooms/{room}/events", HttpCompletionOption.ResponseHeadersRead, Ct);
 
         Assert.Equal(HttpStatusCode.TooManyRequests, response.StatusCode);
-        Assert.Equal(1, capture.Sum("dotwire.rejections", ("transport", "sse"), ("reason", "too_many_connections"), ("operation", "connect")));
+        Assert.Equal(1,
+            capture.Sum("dotwire.rejections", ("transport", "sse"), ("reason", "too_many_connections"),
+                ("operation", "connect")));
         limiter.Release("u1");
     }
 }
@@ -342,7 +392,8 @@ public class RealtimeUnitSecurityTests
 {
     private static readonly Guid RoomId = Guid.NewGuid();
 
-    private static RoomInterestManager CreateInterestManager(INatsConnection? nats = null, bool natsEnabled = false, PresenceCoalescer? presence = null, DotwireMetrics? metrics = null)
+    private static RoomInterestManager CreateInterestManager(INatsConnection? nats = null, bool natsEnabled = false,
+        PresenceCoalescer? presence = null, DotwireMetrics? metrics = null)
     {
         nats ??= DispatchProxy.Create<INatsConnection, RealtimeFanoutUnitTests.CountingNats>();
         var encryption = new EncryptionOptions { ActiveKeyId = "k1" };
@@ -352,7 +403,8 @@ public class RealtimeUnitSecurityTests
             nats,
             new RoomHubLifetimeManager(NullLogger<DefaultHubLifetimeManager<RoomHub>>.Instance),
             new MessageCipher(Options.Create(encryption)),
-            presence ?? new PresenceCoalescer(nats, Options.Create(new NatsOptions { Enabled = false }), NullLogger<PresenceCoalescer>.Instance),
+            presence ?? new PresenceCoalescer(nats, Options.Create(new NatsOptions { Enabled = false }),
+                NullLogger<PresenceCoalescer>.Instance),
             natsOptions,
             NullLogger<RoomInterestManager>.Instance,
             metrics ?? TestMetrics.Create().Metrics,
@@ -408,7 +460,8 @@ public class RealtimeUnitSecurityTests
     public void Presence_IsRefCountedPerUser()
     {
         var nats = DispatchProxy.Create<INatsConnection, RealtimeFanoutUnitTests.CountingNats>();
-        var presence = new PresenceCoalescer(nats, Options.Create(new NatsOptions { Enabled = true }), NullLogger<PresenceCoalescer>.Instance);
+        var presence = new PresenceCoalescer(nats, Options.Create(new NatsOptions { Enabled = true }),
+            NullLogger<PresenceCoalescer>.Instance);
 
         presence.QueueJoin(RoomId, "u1");
         presence.QueueJoin(RoomId, "u1");
@@ -426,7 +479,8 @@ public class RealtimeUnitSecurityTests
     public void Presence_QueuesNothingWhenNatsIsDisabled()
     {
         var nats = DispatchProxy.Create<INatsConnection, RealtimeFanoutUnitTests.CountingNats>();
-        var presence = new PresenceCoalescer(nats, Options.Create(new NatsOptions { Enabled = false }), NullLogger<PresenceCoalescer>.Instance);
+        var presence = new PresenceCoalescer(nats, Options.Create(new NatsOptions { Enabled = false }),
+            NullLogger<PresenceCoalescer>.Instance);
 
         for (var i = 0; i < 100; i++)
             presence.QueueJoin(Guid.NewGuid(), "u1");
@@ -442,12 +496,17 @@ public class RealtimeUnitSecurityTests
         public override IDictionary<object, object?> Items { get; } = new Dictionary<object, object?>();
         public override IFeatureCollection Features { get; } = new FeatureCollection();
         public override CancellationToken ConnectionAborted => CancellationToken.None;
-        public override void Abort() { }
+
+        public override void Abort()
+        {
+        }
     }
 
     private sealed class DummyHub : Hub
     {
-        public void Subscribe(Guid roomId) { }
+        public void Subscribe(Guid roomId)
+        {
+        }
     }
 
     [Fact]
@@ -461,6 +520,7 @@ public class RealtimeUnitSecurityTests
         }), metrics);
         var method = typeof(DummyHub).GetMethod(nameof(DummyHub.Subscribe))!;
         var services = new ServiceCollection().BuildServiceProvider();
+
         HubInvocationContext Invocation(string connectionId) =>
             new(new FakeCaller(connectionId, "u1"), services, new DummyHub(), method, [Guid.NewGuid()]);
 
@@ -469,7 +529,9 @@ public class RealtimeUnitSecurityTests
             await filter.InvokeMethodAsync(Invocation("c2"), _ => ValueTask.FromResult<object?>(null)));
 
         Assert.Equal("RateLimited", ex.Message);
-        Assert.Equal(1, capture.Sum("dotwire.rejections", ("transport", "hub"), ("reason", "rate_limited"), ("operation", "subscribe")));
+        Assert.Equal(1,
+            capture.Sum("dotwire.rejections", ("transport", "hub"), ("reason", "rate_limited"),
+                ("operation", "subscribe")));
     }
 
     [Fact]
@@ -507,9 +569,11 @@ public class RealtimeUnitSecurityTests
 
         var (_, keepRevoked) = await interest.RegisterSseConnectionAsync(keepRoom, "sse-keep", "keep", 8, "member");
         var (_, goneRevoked) = await interest.RegisterSseConnectionAsync(dropRoom, "sse-gone", "keep", 8, "member");
-        var (_, demotedRevoked) = await interest.RegisterSseConnectionAsync(keepRoom, "sse-demoted", "demoted", 8, "admin");
+        var (_, demotedRevoked) =
+            await interest.RegisterSseConnectionAsync(keepRoom, "sse-demoted", "demoted", 8, "admin");
 
-        var sweeper = new MembershipSweeper(interest, store, Options.Create(new DotwireOptions()), NullLogger<MembershipSweeper>.Instance);
+        var sweeper = new MembershipSweeper(interest, store, Options.Create(new DotwireOptions()),
+            NullLogger<MembershipSweeper>.Instance);
         var revoked = await sweeper.SweepAsync(CancellationToken.None);
 
         Assert.Equal(2, revoked);
@@ -647,6 +711,7 @@ public class RealtimeUnitSecurityTests
     public async Task Replay_UndecryptableRowsStillAdvanceTheCursor()
     {
         var pages = 0;
+
         Task<(List<(ulong, DateTimeOffset, string, string, byte[])>, bool)> Page(ulong after, CancellationToken _)
         {
             pages++;
@@ -656,7 +721,8 @@ public class RealtimeUnitSecurityTests
             return Task.FromResult((rows, after < 9));
         }
 
-        var (last, truncated) = await Events.ReplayAsync(0, 0, Page, (_, _) => Task.FromResult(false), CancellationToken.None);
+        var (last, truncated) =
+            await Events.ReplayAsync(0, 0, Page, (_, _) => Task.FromResult(false), CancellationToken.None);
 
         Assert.Equal(12UL, last);
         Assert.False(truncated);
@@ -667,10 +733,14 @@ public class RealtimeUnitSecurityTests
     public async Task Replay_StopsAtTheRowCapAndReportsTruncation()
     {
         Task<(List<(ulong, DateTimeOffset, string, string, byte[])>, bool)> Page(ulong after, CancellationToken _) =>
-            Task.FromResult((Enumerable.Range(1, 10).Select(i => (after + (ulong)i, DateTimeOffset.UtcNow, "s", "k", Array.Empty<byte>())).ToList(), true));
+            Task.FromResult((
+                Enumerable.Range(1, 10)
+                    .Select(i => (after + (ulong)i, DateTimeOffset.UtcNow, "s", "k", Array.Empty<byte>())).ToList(),
+                true));
 
         var delivered = 0;
-        var (last, truncated) = await Events.ReplayAsync(100, 25, Page, (_, _) => Task.FromResult(++delivered > 0), CancellationToken.None);
+        var (last, truncated) = await Events.ReplayAsync(100, 25, Page, (_, _) => Task.FromResult(++delivered > 0),
+            CancellationToken.None);
 
         Assert.True(truncated);
         Assert.Equal(25, delivered);

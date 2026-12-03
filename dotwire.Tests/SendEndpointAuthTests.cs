@@ -1,7 +1,10 @@
+using System.Buffers.Text;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
@@ -84,7 +87,7 @@ public class SendEndpointAuthTests : IClassFixture<WebApplicationFactory<Program
     [Fact]
     public async Task UnknownKid_Is401()
     {
-        var token = TestTokens.Mint("user-1", rsa: RSA.Create(2048), kid: "unknown-kid");
+        var token = TestTokens.Mint("user-1", privateKeyPem:TestKeys.OtherPrivatePem, kid: "unknown-kid");
         var response = await Send(Client(token));
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
@@ -100,20 +103,10 @@ public class SendEndpointAuthTests : IClassFixture<WebApplicationFactory<Program
     [Fact]
     public async Task MissingKid_Is401()
     {
-        // AUTH.md, "Token contract": kid is required in every token's header. A validly
-        // signed token that simply omits kid must still be rejected (SigningKeyRing fails
-        // closed on a null/empty kid rather than trying every configured key).
-        var token = new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
-        {
-            Issuer = TestTokens.Issuer,
-            Audience = TestTokens.Audience,
-            Claims = new Dictionary<string, object> { ["sub"] = "user-1", ["dw:role"] = "member" },
-            Expires = DateTime.UtcNow.AddMinutes(15),
-            SigningCredentials = new SigningCredentials(
-                new RsaSecurityKey(TestKeys.Rsa), // no KeyId set, no kid header
-                SecurityAlgorithms.RsaSha256),
-        });
 
+        var token = TestTokens.Jws(
+            new JsonObject { ["alg"] = "SLH-DSA-SHA2-128s", ["typ"] = "JWT" }, Claims(), TestKeys.PrivatePem);
+        
         var response = await Send(Client(token));
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
@@ -121,19 +114,22 @@ public class SendEndpointAuthTests : IClassFixture<WebApplicationFactory<Program
     [Fact]
     public async Task Hs256Token_Is401()
     {
-        // RS256 only . a symmetric token must never validate (AUTH.md, "Threat notes").
-        var hs256 = new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
-        {
-            Issuer = TestTokens.Issuer,
-            Audience = TestTokens.Audience,
-            Claims = new Dictionary<string, object> { ["sub"] = "user-1", ["dw:role"] = "member" },
-            Expires = DateTime.UtcNow.AddMinutes(15),
-            SigningCredentials = new SigningCredentials(
-                new SymmetricSecurityKey(RandomNumberGenerator.GetBytes(32)) { KeyId = TestKeys.Kid },
-                SecurityAlgorithms.HmacSha256),
-        });
+        var signingInput = Encode(new JsonObject { ["alg"] = "HS256", ["kid"] = TestKeys.Kid, ["typ"] = "JWT" }) +
+                           "." + Encode(Claims());
+        var mac = HMACSHA256.HashData(RandomNumberGenerator.GetBytes(32), Encoding.ASCII.GetBytes(signingInput));
 
-        var response = await Send(Client(hs256));
+        var response = await Send(Client(signingInput + "." + Base64Url.EncodeToString(mac)));
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
+    
+    private static JsonObject Claims() => new()
+    {
+        ["iss"] = TestTokens.Issuer,
+        ["aud"] = TestTokens.Audience,
+        ["sub"] = "user-1",
+        ["dw:role"] = "member",
+        ["exp"] = DateTimeOffset.UtcNow.AddMinutes(15).ToUnixTimeSeconds(),
+    };
+
+    private static string Encode(JsonObject json) => Base64Url.EncodeToString(Encoding.UTF8.GetBytes(json.ToJsonString()));
 }

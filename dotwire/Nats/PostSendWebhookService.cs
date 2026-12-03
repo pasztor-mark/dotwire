@@ -90,7 +90,7 @@ public sealed class PostSendWebhookService : BackgroundService
         var postSend = _options.Value.PostSend;
         var body = JsonSerializer.SerializeToUtf8Bytes(request, DotwireJsonContext.Default.PostSendWebhookRequest);
         var delay = TimeSpan.FromSeconds(1);
-
+        var secret = WebhookEnvelope.DecodeSecret(_options.Value.Secret, WebhookUrlRules.SecretSetting);
         for (var attempt = 1; attempt <= postSend.MaxAttempts; attempt++)
         {
             try
@@ -98,9 +98,8 @@ public sealed class PostSendWebhookService : BackgroundService
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                 cts.CancelAfter(TimeSpan.FromMilliseconds(postSend.TimeoutMs));
 
-                using var httpRequest = PresendWebhookClient.BuildRequest(postSend.Url!, body, "postsend");
-                PresendWebhookClient.SignIfConfigured(httpRequest, body, _options.Value.Secret, DateTimeOffset.UtcNow);
-
+                using var httpRequest = PresendWebhookClient.BuildSealedRequest(
+                    postSend.Url!, "postsend", body, secret, DateTimeOffset.UtcNow, out _, out _);
                 var client = _httpClientFactory.CreateClient(PresendWebhookClient.HttpClientName);
                 using var response = await client.SendAsync(httpRequest, cts.Token);
                 if (response.IsSuccessStatusCode)

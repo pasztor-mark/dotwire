@@ -47,6 +47,8 @@ public sealed class NatsOptions
 
     public long AuditMaxBytes { get; set; } = 1024L * 1024 * 1024;
 
+    public string? TlsCaFile { get; set; }
+    
     public string ErasureNoticesStream { get; set; } = "ERASURES";
 
     public string ErasureNoticesSubject { get; set; } = "dotwire.erasures";
@@ -85,6 +87,8 @@ public sealed class AuditWriterSection
 
     /// <summary>Delay before retrying the advisory lock when another node holds it.</summary>
     public int StandbyRetrySeconds { get; set; } = 5;
+    
+    
 }
 
 public sealed class AccessLogWriterSection

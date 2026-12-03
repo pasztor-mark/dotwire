@@ -48,7 +48,7 @@ public sealed class DotwireOptions
 
 public sealed class HubSendOptions
 {
-    public bool Enabled { get; set; }
+    public bool Enabled { get; set; } = true;
 }
 
 public sealed class AuthBatchingOptions

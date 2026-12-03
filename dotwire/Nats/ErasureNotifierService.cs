@@ -64,15 +64,14 @@ public sealed class ErasureNotifierService(
         var deliveries = msg.Metadata?.NumDelivered ?? 1UL;
         var streamSequence = msg.Metadata?.Sequence.Stream ?? 0UL;
         string reason;
-
+        var secret = WebhookEnvelope.DecodeSecret(webhookOptions.Value.Secret, WebhookUrlRules.SecretSetting);
         try
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             cts.CancelAfter(TimeSpan.FromMilliseconds(erasure.TimeoutMs));
 
-            using var request = PresendWebhookClient.BuildRequest(erasure.Url!, body, "erasure");
-            PresendWebhookClient.SignIfConfigured(request, body, webhookOptions.Value.Secret, DateTimeOffset.UtcNow);
-
+            using var request = PresendWebhookClient.BuildSealedRequest(
+                erasure.Url!, "erasure", body, secret, DateTimeOffset.UtcNow, out _, out _);
             var client = httpClientFactory.CreateClient(PresendWebhookClient.HttpClientName);
             using var response = await client.SendAsync(request, cts.Token);
             if (response.IsSuccessStatusCode)

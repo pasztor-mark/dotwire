@@ -473,7 +473,11 @@ public class HttpPipelineSecurityTests(WebApplicationFactory<Program> factory) :
     [Fact]
     public async Task RestSend_FlagOff_ExhaustedBucketWithMalformedBody_Is429Not400()
     {
-        var (app, _) = App(TinyRouteBuckets);
+        var (app, _) = App(b =>
+        {
+            TinyRouteBuckets(b);
+            b.UseSetting("Dotwire:HubSend:Enabled", "false");
+        });
         var client = WithToken(app.CreateClient(), TestTokens.Mint("u1"));
 
         var statuses = new List<HttpStatusCode>();
@@ -556,7 +560,11 @@ public class HttpPipelineSecurityTests(WebApplicationFactory<Program> factory) :
     [Fact]
     public void InsecureWebhookUrl_FailsStartup()
     {
-        var (app, _) = App(b => b.UseSetting("Dotwire:Webhooks:Presend:Url", "http://hooks.example/presend"));
+        var (app, _) = App(b =>
+        {
+            b.UseSetting("Dotwire:Webhooks:Presend:Url", "http://hooks.example/presend");
+            b.UseSetting("Dotwire:Webhooks:Secret", TestWebhooks.Secret);
+        });
 
         Assert.Throws<InvalidOperationException>(() => app.Services);
     }

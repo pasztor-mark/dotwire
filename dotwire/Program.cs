@@ -25,7 +25,7 @@ if (args is ["--healthcheck", ..])
 DotNetEnv.Env.TraversePath().Load();
 
 var builder = WebApplication.CreateSlimBuilder(args);
-
+builder.WebHost.UseKestrelHttpsConfiguration();
 builder.Services.Configure<DotwireOptions>(builder.Configuration.GetSection(DotwireOptions.SectionName));
 builder.Services.Configure<NatsOptions>(builder.Configuration.GetSection(NatsOptions.SectionName));
 builder.Services.Configure<PostgresOptions>(builder.Configuration.GetSection(PostgresOptions.SectionName));
@@ -45,28 +45,45 @@ var dotwireOptions = builder.Configuration.GetSection(DotwireOptions.SectionName
                      new DotwireOptions();
 LogSwitches.Apply(builder.Logging, dotwireOptions);
 Telemetry.Apply(builder.Services, dotwireOptions, builder.Configuration["OTEL_SERVICE_NAME"]);
-builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = dotwireOptions.MaxRequestBodyBytes);
+builder.WebHost.ConfigureKestrel(k => { k.Limits.MaxRequestBodySize = dotwireOptions.MaxRequestBodyBytes; k.Limits.MaxRequestLineSize = 64 * 1024; k.Limits.MaxRequestHeadersTotalSize = 64 * 1024; k.Limits.Http2.MaxRequestHeaderFieldSize = 64 * 1024; });
 builder.WebHost.UseSockets(o => o.Backlog = 65535);
+
+var bootLoggers = LoggerFactory.Create(b =>
+{
+    b.AddConsole();
+    LogSwitches.Apply(b, dotwireOptions);
+});
 var authOptions = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
-SigningKeyRing.RejectRemovedSettings(builder.Configuration.GetSection(AuthOptions.SectionName));
-var keyRing = new SigningKeyRing(authOptions);
-var webhooksOptions = builder.Configuration.GetSection(WebhooksOptions.SectionName).Get<WebhooksOptions>() ??
-                      new WebhooksOptions();
-WebhookUrlRules.Validate(webhooksOptions);
-AuthLookupRules.Validate(dotwireOptions);
-CompressionRules.Validate(
-    builder.Configuration.GetSection(CompressionOptions.SectionName).Get<CompressionOptions>() ??
-    new CompressionOptions(),
-    builder.Configuration.GetSection(NatsOptions.SectionName).Get<NatsOptions>() ?? new NatsOptions());
-ComplianceRules.Validate(
-    builder.Configuration.GetSection(ComplianceOptions.SectionName).Get<ComplianceOptions>() ?? new ComplianceOptions(),
-    builder.Configuration.GetSection(RetentionOptions.SectionName).Get<RetentionOptions>() ?? new RetentionOptions());
-AccessLogRules.Validate(
-    builder.Configuration.GetSection(AccessLogOptions.SectionName).Get<AccessLogOptions>() ?? new AccessLogOptions(),
-    builder.Configuration.GetSection(NatsOptions.SectionName).Get<NatsOptions>() ?? new NatsOptions(),
-    authOptions,
-    builder.Configuration.GetSection(ComplianceOptions.SectionName).Get<ComplianceOptions>() ??
-    new ComplianceOptions());
+var keyRing = StartupRefusal.Guard(bootLoggers, () =>
+{
+    SigningKeyRing.RejectRemovedSettings(builder.Configuration.GetSection(AuthOptions.SectionName));
+    return new SigningKeyRing(authOptions);
+});
+
+var webhooksOptions = builder.Configuration.GetSection(WebhooksOptions.SectionName).Get<WebhooksOptions>() ?? new WebhooksOptions();
+var natsOptions = builder.Configuration.GetSection(NatsOptions.SectionName).Get<NatsOptions>() ?? new NatsOptions();
+StartupRefusal.Guard(bootLoggers, () =>
+{
+    WebhookUrlRules.Validate(webhooksOptions, builder.Environment.IsDevelopment());
+    AuthLookupRules.Validate(dotwireOptions);
+    CompressionRules.Validate(
+        builder.Configuration.GetSection(CompressionOptions.SectionName).Get<CompressionOptions>() ?? new CompressionOptions(),
+        natsOptions);
+    ComplianceRules.Validate(
+        builder.Configuration.GetSection(ComplianceOptions.SectionName).Get<ComplianceOptions>() ?? new ComplianceOptions(),
+        builder.Configuration.GetSection(RetentionOptions.SectionName).Get<RetentionOptions>() ?? new RetentionOptions());
+    AccessLogRules.Validate(
+        builder.Configuration.GetSection(AccessLogOptions.SectionName).Get<AccessLogOptions>() ?? new AccessLogOptions(),
+        natsOptions,
+        authOptions,
+        builder.Configuration.GetSection(ComplianceOptions.SectionName).Get<ComplianceOptions>() ?? new ComplianceOptions());
+
+    if (!builder.Environment.IsDevelopment())
+    {
+        TlsRules.ValidateConnection(builder.Configuration, natsOptions);
+        TlsRules.ValidateEndpoints(builder.Configuration);
+    }
+});
 
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
@@ -76,7 +93,7 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
         {
             ValidIssuer = authOptions.Issuer,
             ValidAudience = authOptions.Audience,
-            ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
+            ValidAlgorithms = SlhDsaKeys.Algorithms,
             IssuerSigningKeyResolver = (_, _, kid, _) => keyRing.Resolve(kid),
             NameClaimType = "sub",
             ClockSkew = TimeSpan.FromSeconds(authOptions.ClockSkewSeconds),
@@ -175,10 +192,20 @@ builder.Services.AddSingleton<IAccessStore, PostgresAccessStore>();
 if (dotwireOptions.AuthBatching.Enabled)
     builder.Services.AddSingleton<AccessLookupBatcher>();
 
+builder.Services.AddSingleton(sp => new RoomAccessCheck(
+    sp.GetRequiredService<IAccessStore>(),
+    sp.GetRequiredService<DotwireMetrics>(),
+    sp.GetService<AccessCache>(),
+    sp.GetService<AccessLookupBatcher>()));
+
 builder.Services.AddSingleton<INatsConnection>(sp =>
 {
     var options = sp.GetRequiredService<IOptions<NatsOptions>>().Value;
-    return new NatsConnection(new NatsOpts { Url = options.Url });
+    return new NatsConnection(new NatsOpts
+    {
+        Url = options.Url,
+        TlsOpts = new NatsTlsOpts { CaFile = options.TlsCaFile },
+    });
 });
 builder.Services.AddSingleton<INatsJSContext>(sp =>
     new NatsJSContext(sp.GetRequiredService<INatsConnection>()));
@@ -292,49 +319,59 @@ if (nodeRole is NodeRole.All or NodeRole.Gateway)
 app.MapGet("/healthz", () => Results.Ok()).DisableRateLimiting();
 
 var postgres = app.Services.GetRequiredService<IOptions<PostgresOptions>>().Value;
-if (postgres.Migrate)
+try
 {
-    await MigrationRunner.RunAsync(
-        RequireConnectionString(app.Configuration, "PostgresMigrator"),
-        postgres.AppRolePassword,
-        app.Services.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(MigrationRunner)));
 
-    // Retention (spec §3.11): unset means leave whatever the API last set via PUT /admin/retention.
-    var retentionDays = app.Services.GetRequiredService<IOptions<RetentionOptions>>().Value.MessagesDays;
-    if (retentionDays.HasValue)
+    if (postgres.Migrate)
     {
-        await using var dataSource =
-            new NpgsqlDataSourceBuilder(RequireConnectionString(app.Configuration, "PostgresMigrator"))
-                { Name = "migrator" }.Build();
-        await using var conn = await dataSource.OpenConnectionAsync();
-        await using var cmd = new NpgsqlCommand("SELECT set_message_retention($1)", conn);
-        cmd.Parameters.AddWithValue(retentionDays.Value);
-        await cmd.ExecuteScalarAsync();
-    }
+        await MigrationRunner.RunAsync(
+            RequireConnectionString(app.Configuration, "PostgresMigrator"),
+            postgres.AppRolePassword,
+            app.Services.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(MigrationRunner)));
 
-    {
-        await using var dataSource =
-            new NpgsqlDataSourceBuilder(RequireConnectionString(app.Configuration, "PostgresMigrator"))
-                { Name = "migrator" }.Build();
-        await using var conn = await dataSource.OpenConnectionAsync();
-        await using var cmd = new NpgsqlCommand("SELECT set_access_log_retention($1)", conn);
-        cmd.Parameters.AddWithValue(app.Services.GetRequiredService<IOptions<AccessLogOptions>>().Value.RetentionDays);
-        await cmd.ExecuteScalarAsync();
-    }
+        // Retention (spec §3.11): unset means leave whatever the API last set via PUT /admin/retention.
+        var retentionDays = app.Services.GetRequiredService<IOptions<RetentionOptions>>().Value.MessagesDays;
+        if (retentionDays.HasValue)
+        {
+            await using var dataSource =
+                new NpgsqlDataSourceBuilder(RequireConnectionString(app.Configuration, "PostgresMigrator"))
+                    { Name = "migrator" }.Build();
+            await using var conn = await dataSource.OpenConnectionAsync();
+            await using var cmd = new NpgsqlCommand("SELECT set_message_retention($1)", conn);
+            cmd.Parameters.AddWithValue(retentionDays.Value);
+            await cmd.ExecuteScalarAsync();
+        }
 
-    var compressionDays = app.Services.GetRequiredService<IOptions<CompressionOptions>>().Value.AfterDays;
-    if (compressionDays.HasValue)
-    {
-        await using var dataSource =
-            new NpgsqlDataSourceBuilder(RequireConnectionString(app.Configuration, "PostgresMigrator"))
-                { Name = "migrator" }.Build();
-        await using var conn = await dataSource.OpenConnectionAsync();
-        await MessageCompression.ApplyAsync(
-            conn,
-            compressionDays.Value,
-            app.Services.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(MessageCompression)),
-            CancellationToken.None);
+        {
+            await using var dataSource =
+                new NpgsqlDataSourceBuilder(RequireConnectionString(app.Configuration, "PostgresMigrator"))
+                    { Name = "migrator" }.Build();
+            await using var conn = await dataSource.OpenConnectionAsync();
+            await using var cmd = new NpgsqlCommand("SELECT set_access_log_retention($1)", conn);
+            cmd.Parameters.AddWithValue(app.Services.GetRequiredService<IOptions<AccessLogOptions>>().Value
+                .RetentionDays);
+            await cmd.ExecuteScalarAsync();
+        }
+
+        var compressionDays = app.Services.GetRequiredService<IOptions<CompressionOptions>>().Value.AfterDays;
+        if (compressionDays.HasValue)
+        {
+            await using var dataSource =
+                new NpgsqlDataSourceBuilder(RequireConnectionString(app.Configuration, "PostgresMigrator"))
+                    { Name = "migrator" }.Build();
+            await using var conn = await dataSource.OpenConnectionAsync();
+            await MessageCompression.ApplyAsync(
+                conn,
+                compressionDays.Value,
+                app.Services.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(MessageCompression)),
+                CancellationToken.None);
+        }
     }
+}
+catch (Exception ex) when (StartupRefusal.IsTlsHandshakeFailure(ex))
+{
+    StartupRefusal.Log(bootLoggers, StartupRefusal.PostgresTlsHint);
+    throw;
 }
 
 var nats = app.Services.GetRequiredService<IOptions<NatsOptions>>().Value;

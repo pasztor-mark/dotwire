@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -7,7 +8,9 @@ using System.Text;
 using System.Text.Json;
 using Dotwire.Host;
 using Dotwire.Host.Moderation;
+using Dotwire.Nats;
 using Xunit;
+using static dotwire.Tests.TestWebhooks;
 
 namespace dotwire.Tests;
 
@@ -15,27 +18,26 @@ namespace dotwire.Tests;
 /// Pure SDK-side coverage for <see cref="DotwireHostClient"/> that needs no running dotwire
 /// server: error mapping, role-resolution retry-once, hooks (in-process and inside the
 /// webhook handlers), <see cref="DotwireHostClient.HandleClientSendAsync"/> result shapes,
-/// webhook signature verification, and the SSE parser against a hand-written wire stream.
+/// sealed webhook handling, and the SSE parser against a hand-written wire stream.
 /// Server routing/auth-gate coverage against a real dotwire lives in
 /// <see cref="DotwireHostClientComposeTests"/>.
 /// </summary>
 public class DotwireHostClientUnitTests
 {
     private static (DotwireHostClient Client, StubHandler Handler) MakeClient(
-        string? webhookSecret = null, bool allowUnsigned = true, bool allowLegacy = false)
+        string? webhookSecret = TestWebhooks.Secret, Uri? realtimeUrl = null)
     {
         var handler = new StubHandler();
         var http = new HttpClient(handler) { BaseAddress = new Uri("http://test.local") };
         var options = new DotwireHostOptions
         {
             BaseUrl = http.BaseAddress,
+            RealtimeUrl = realtimeUrl,
             Issuer = TestTokens.Issuer,
             Audience = TestTokens.Audience,
             KeyId = TestKeys.Kid,
             PrivateKeyPem = TestKeys.PrivatePem,
             WebhookSecret = webhookSecret,
-            AllowUnsignedWebhooks = allowUnsigned,
-            AllowLegacyWebhookSignatures = allowLegacy,
             RoleCacheTtl = TimeSpan.FromMinutes(5),
         };
         var signer = new DotwireTokenSigner(options);
@@ -68,7 +70,47 @@ public class DotwireHostClientUnitTests
         if (errorCode is not null)
             Assert.Equal(errorCode, ex.ErrorCode);
     }
+    
+    [Fact]
+    public async Task MemberCallTokens_AreCachedPerUserAndRole()
+    {
+        var (client, handler) = MakeClient();
+        var tokens = new List<string>();
+        handler.Respond(req =>
+        {
+            lock (tokens)
+                tokens.Add(req.Headers.Authorization!.Parameter!);
+            return MakeResponse(HttpStatusCode.OK, "[]");
+        });
+        var room = Guid.NewGuid();
 
+        await client.GetRoomParticipantsAsync(room, "user-1", TestContext.Current.CancellationToken);
+        await client.GetRoomParticipantsAsync(room, "user-1", TestContext.Current.CancellationToken);
+        await client.GetRoomParticipantsAsync(room, "user-2", TestContext.Current.CancellationToken);
+
+        Assert.Equal(tokens[0], tokens[1]);
+        Assert.NotEqual(tokens[0], tokens[2]);
+    }
+    [Theory]
+    [InlineData(null, "test.local")]
+    [InlineData("https://rt.example", "rt.example")]
+    public async Task SseStream_GoesToRealtimeUrl_WhenSet(string? realtimeUrl, string expectedHost)
+    {
+        var (client, handler) = MakeClient(realtimeUrl: realtimeUrl is null ? null : new Uri(realtimeUrl));
+        string? host = null;
+        handler.Respond(req =>
+        {
+            host = req.RequestUri!.Host;
+            return MakeResponse(HttpStatusCode.NotFound, null);
+        });
+
+        await Assert.ThrowsAsync<DotwireApiException>(async () =>
+        {
+            await foreach (var _ in client.StreamEventsAsync(Guid.NewGuid(), "user-1", new StreamOptions { AutoResume = false }, TestContext.Current.CancellationToken)) { }
+        });
+
+        Assert.Equal(expectedHost, host);
+    }
     [Fact]
     public async Task RedactMessageAsync_PresendRejected_MapsToPresendRejectedKind()
     {
@@ -544,17 +586,16 @@ public class DotwireHostClientUnitTests
     // ---- webhook handlers -------------------------------------------------------
 
     [Fact]
-    public async Task HandlePresendWebhookAsync_NoSignatureConfigured_DefaultAllowsWhenNoHook()
+    public async Task HandlePresendWebhookAsync_DefaultAllowsWhenNoHook()
     {
         var (client, _) = MakeClient();
         var roomId = Guid.NewGuid();
-        await using var body = JsonBody($$"""{"roomId":"{{roomId}}","senderId":"user-1","content":"hi","time":"2026-01-01T00:00:00Z","source":"member"}""");
+        var request = Sealed("presend", $$"""{"roomId":"{{roomId}}","senderId":"user-1","content":"hi","time":"2026-01-01T00:00:00Z","source":"member"}""");
 
-        var result = await client.HandlePresendWebhookAsync(body, (string?)null, TestContext.Current.CancellationToken);
+        var result = await client.HandlePresendWebhookAsync(new MemoryStream(request.Envelope), request.Headers, TestContext.Current.CancellationToken);
 
         Assert.Equal(200, result.StatusCode);
-        using var doc = JsonDocument.Parse(result.Json);
-        Assert.True(doc.RootElement.GetProperty("allow").GetBoolean());
+        Assert.True(OpenedReply(result, request).GetProperty("allow").GetBoolean());
     }
 
     [Fact]
@@ -565,21 +606,15 @@ public class DotwireHostClientUnitTests
             ctx.Content == "bad" ? PresendResult.Reject("blocked") : PresendResult.Accept("rewritten"));
         var roomId = Guid.NewGuid();
 
-        await using (var okBody = JsonBody($$"""{"roomId":"{{roomId}}","senderId":"user-1","content":"ok","time":"2026-01-01T00:00:00Z","source":"member"}"""))
-        {
-            var allowed = await client.HandlePresendWebhookAsync(okBody, (string?)null, TestContext.Current.CancellationToken);
-            using var doc = JsonDocument.Parse(allowed.Json);
-            Assert.True(doc.RootElement.GetProperty("allow").GetBoolean());
-            Assert.Equal("rewritten", doc.RootElement.GetProperty("content").GetString());
-        }
+        var ok = Sealed("presend", $$"""{"roomId":"{{roomId}}","senderId":"user-1","content":"ok","time":"2026-01-01T00:00:00Z","source":"member"}""");
+        var allowed = OpenedReply(await client.HandlePresendWebhookAsync(new MemoryStream(ok.Envelope), ok.Headers, TestContext.Current.CancellationToken), ok);
+        Assert.True(allowed.GetProperty("allow").GetBoolean());
+        Assert.Equal("rewritten", allowed.GetProperty("content").GetString());
 
-        await using (var badBody = JsonBody($$"""{"roomId":"{{roomId}}","senderId":"user-1","content":"bad","time":"2026-01-01T00:00:00Z","source":"member"}"""))
-        {
-            var rejected = await client.HandlePresendWebhookAsync(badBody, (string?)null, TestContext.Current.CancellationToken);
-            using var doc = JsonDocument.Parse(rejected.Json);
-            Assert.False(doc.RootElement.GetProperty("allow").GetBoolean());
-            Assert.Equal("blocked", doc.RootElement.GetProperty("reason").GetString());
-        }
+        var bad = Sealed("presend", $$"""{"roomId":"{{roomId}}","senderId":"user-1","content":"bad","time":"2026-01-01T00:00:00Z","source":"member"}""");
+        var rejected = OpenedReply(await client.HandlePresendWebhookAsync(new MemoryStream(bad.Envelope), bad.Headers, TestContext.Current.CancellationToken), bad);
+        Assert.False(rejected.GetProperty("allow").GetBoolean());
+        Assert.Equal("blocked", rejected.GetProperty("reason").GetString());
     }
 
     [Fact]
@@ -589,12 +624,12 @@ public class DotwireHostClientUnitTests
         PostSendContext? seen = null;
         client.PostSend = (ctx, _) => { seen = ctx; return Task.CompletedTask; };
         var roomId = Guid.NewGuid();
-        await using var body = JsonBody($$"""{"roomId":"{{roomId}}","seq":9,"senderId":"user-1","content":"hi","time":"2026-01-01T00:00:00Z","source":"member"}""");
+        var request = Sealed("postsend", $$"""{"roomId":"{{roomId}}","seq":9,"senderId":"user-1","content":"hi","time":"2026-01-01T00:00:00Z","source":"member"}""");
 
-        var result = await client.HandlePostSendWebhookAsync(body, (string?)null, TestContext.Current.CancellationToken);
+        var result = await client.HandlePostSendWebhookAsync(new MemoryStream(request.Envelope), request.Headers, TestContext.Current.CancellationToken);
 
         Assert.Equal(200, result.StatusCode);
-        Assert.Equal("{}", result.Json);
+        Assert.Equal("{}"u8.ToArray(), result.Body);
         Assert.NotNull(seen);
         Assert.Equal(9UL, seen!.Seq);
         Assert.Equal(roomId, seen.RoomId);
@@ -612,42 +647,13 @@ public class DotwireHostClientUnitTests
         await using (var body = JsonBody($$"""{"roomId":"{{roomId}}","content":"hi"}"""))
             await client.HandleClientSendAsync(body, "user-1", TestContext.Current.CancellationToken);
 
-        await using (var webhookBody = JsonBody($$"""{"roomId":"{{roomId}}","seq":2,"senderId":"user-2","content":"hi","time":"2026-01-01T00:00:00Z","source":"member"}"""))
-            await client.HandlePostSendWebhookAsync(webhookBody, (string?)null, TestContext.Current.CancellationToken);
+        var webhook = Sealed("postsend", $$"""{"roomId":"{{roomId}}","seq":2,"senderId":"user-2","content":"hi","time":"2026-01-01T00:00:00Z","source":"member"}""");
+        await client.HandlePostSendWebhookAsync(new MemoryStream(webhook.Envelope), webhook.Headers, TestContext.Current.CancellationToken);
 
         Assert.True(queue.Reader.TryRead(out var first));
         Assert.Equal(1UL, first.Seq);
         Assert.True(queue.Reader.TryRead(out var second));
         Assert.Equal(2UL, second.Seq);
-    }
-
-    [Fact]
-    public async Task WebhookHandlers_SignatureVerification_CorrectAndIncorrect()
-    {
-        const string secret = "test-secret";
-        var (client, _) = MakeClient(secret, allowUnsigned: false, allowLegacy: true);
-        var roomId = Guid.NewGuid();
-        var json = $$"""{"roomId":"{{roomId}}","senderId":"user-1","content":"hi","time":"2026-01-01T00:00:00Z","source":"member"}""";
-        var bytes = Encoding.UTF8.GetBytes(json);
-        var correctSig = "sha256=" + Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), bytes)).ToLowerInvariant();
-
-        await using (var body = new MemoryStream(bytes))
-        {
-            var ok = await client.HandlePresendWebhookAsync(body, correctSig, TestContext.Current.CancellationToken);
-            Assert.Equal(200, ok.StatusCode);
-        }
-
-        await using (var body = new MemoryStream(bytes))
-        {
-            var bad = await client.HandlePresendWebhookAsync(body, "sha256=deadbeef", TestContext.Current.CancellationToken);
-            Assert.Equal(401, bad.StatusCode);
-        }
-
-        await using (var body = new MemoryStream(bytes))
-        {
-            var missing = await client.HandlePresendWebhookAsync(body, (string?)null, TestContext.Current.CancellationToken);
-            Assert.Equal(401, missing.StatusCode);
-        }
     }
 
     // ---- SSE parser -------------------------------------------------------
@@ -996,10 +1002,16 @@ public class DotwireHostClientUnitTests
 
 public class DotwireHostClientSecurityTests
 {
-    private const string Secret = "test-secret";
+    
+    [Theory]
+    [InlineData("test-secret")]
+    [InlineData("AAAA")]
+    public void Constructor_RejectsAWeakWebhookSecret(string secret) =>
+        Assert.Throws<InvalidOperationException>(() => MakeClient(webhookSecret: secret));
+    private const string Secret = TestWebhooks.Secret;
 
     private static (DotwireHostClient Client, RecordingHandler Handler) MakeClient(
-        string? webhookSecret = Secret, bool allowUnsigned = false, bool allowLegacy = false, int maxBody = 1024 * 1024)
+        string? webhookSecret = Secret, int maxBody = 1024 * 1024)
     {
         var handler = new RecordingHandler();
         var http = new HttpClient(handler) { BaseAddress = new Uri("http://test.local") };
@@ -1011,24 +1023,18 @@ public class DotwireHostClientSecurityTests
             KeyId = TestKeys.Kid,
             PrivateKeyPem = TestKeys.PrivatePem,
             WebhookSecret = webhookSecret,
-            AllowUnsignedWebhooks = allowUnsigned,
-            AllowLegacyWebhookSignatures = allowLegacy,
             MaxWebhookBodyBytes = maxBody,
         };
         return (new DotwireHostClient(http, new DotwireTokenSigner(options), options), handler);
     }
 
-    private static byte[] PresendBody() =>
-        Encoding.UTF8.GetBytes($$"""{"roomId":"{{Guid.NewGuid()}}","senderId":"user-1","content":"hi","time":"2026-01-01T00:00:00Z","source":"member"}""");
+    private static string PresendJson() =>
+        $$"""{"roomId":"{{Guid.NewGuid()}}","senderId":"user-1","content":"hi","time":"2026-01-01T00:00:00Z","source":"member"}""";
 
-    private static string Sign(byte[] payload) =>
-        "sha256=" + Convert.ToHexStringLower(HMACSHA256.HashData(Encoding.UTF8.GetBytes(Secret), payload));
+    private static byte[] PresendBody() => Encoding.UTF8.GetBytes(PresendJson());
 
-    private static WebhookHeaders V2(byte[] body, DateTimeOffset at)
-    {
-        var ts = at.ToUnixTimeSeconds().ToString();
-        return new WebhookHeaders(Sign(body), ts, Sign(Encoding.UTF8.GetBytes(ts + ".").Concat(body).ToArray()));
-    }
+    private const string PostSendJson =
+        """{"roomId":"00000000-0000-0000-0000-000000000000","seq":1,"senderId":"u","content":"c","time":"2026-01-01T00:00:00Z","source":"member"}""";
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -1036,29 +1042,49 @@ public class DotwireHostClientSecurityTests
     public async Task Webhooks_WithoutSecret_RefuseToRun()
     {
         var (client, _) = MakeClient(webhookSecret: null);
+        var request = Sealed("presend", PresendJson());
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => client.HandlePresendWebhookAsync(new MemoryStream(PresendBody()), (string?)null, Ct));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => client.HandlePostSendWebhookAsync(new MemoryStream(PresendBody()), (string?)null, Ct));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => client.HandlePresendWebhookAsync(new MemoryStream(request.Envelope), request.Headers, Ct));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => client.HandlePostSendWebhookAsync(new MemoryStream(request.Envelope), request.Headers, Ct));
     }
 
     [Fact]
-    public async Task Webhooks_TimestampedSignature_IsAccepted()
+    public async Task HandlePresendWebhookAsync_SealsTheVerdict_ForThisRequestOnly()
     {
         var (client, _) = MakeClient();
-        var body = PresendBody();
+        var request = Sealed("presend", PresendJson());
+        var other = Sealed("presend", """{"roomId":"00000000-0000-0000-0000-000000000000","senderId":"x","content":"x","time":"2026-01-01T00:00:00Z","source":"member"}""");
 
-        var result = await client.HandlePresendWebhookAsync(new MemoryStream(body), V2(body, DateTimeOffset.UtcNow), Ct);
+        var result = await client.HandlePresendWebhookAsync(new MemoryStream(request.Envelope), request.Headers, Ct);
 
         Assert.Equal(200, result.StatusCode);
+        Assert.Equal("application/octet-stream", result.ContentType);
+        Assert.True(OpenedReply(result, request).GetProperty("allow").GetBoolean());
+        Assert.Null(WebhookEnvelope.OpenReply(
+            TestWebhooks.SecretBytes, long.Parse(other.Headers.Timestamp!), WebhookEnvelope.SaltOf(other.Envelope), result.Body));
     }
 
     [Fact]
-    public async Task Webhooks_StaleTimestamp_IsRejected()
+    public async Task Webhooks_EnvelopeForAnotherEvent_Is401()
     {
         var (client, _) = MakeClient();
-        var body = PresendBody();
+        var postsend = Sealed("postsend", PostSendJson);
 
-        var result = await client.HandlePresendWebhookAsync(new MemoryStream(body), V2(body, DateTimeOffset.UtcNow.AddMinutes(-10)), Ct);
+        var result = await client.HandlePresendWebhookAsync(new MemoryStream(postsend.Envelope), postsend.Headers, Ct);
+
+        Assert.Equal(401, result.StatusCode);
+        Assert.Equal("{}"u8.ToArray(), result.Body);
+    }
+
+    [Theory]
+    [InlineData(-310)]
+    [InlineData(310)]
+    public async Task Webhooks_TimestampOutsideTolerance_Is401(int offsetSeconds)
+    {
+        var (client, _) = MakeClient();
+        var request = Sealed("postsend", PostSendJson, DateTimeOffset.UtcNow.AddSeconds(offsetSeconds));
+
+        var result = await client.HandlePostSendWebhookAsync(new MemoryStream(request.Envelope), request.Headers, Ct);
 
         Assert.Equal(401, result.StatusCode);
     }
@@ -1067,35 +1093,36 @@ public class DotwireHostClientSecurityTests
     public async Task Webhooks_TamperedTimestamp_IsRejected()
     {
         var (client, _) = MakeClient();
-        var body = PresendBody();
-        var headers = V2(body, DateTimeOffset.UtcNow.AddMinutes(-10)) with { Timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString() };
+        var request = Sealed("presend", PresendJson(), DateTimeOffset.UtcNow.AddMinutes(-10));
+        var headers = request.Headers with { Timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture) };
 
-        var result = await client.HandlePresendWebhookAsync(new MemoryStream(body), headers, Ct);
+        var result = await client.HandlePresendWebhookAsync(new MemoryStream(request.Envelope), headers, Ct);
 
         Assert.Equal(401, result.StatusCode);
     }
 
     [Fact]
-    public async Task Webhooks_LegacyBodyOnlySignature_NeedsOptIn()
+    public async Task Webhooks_OneFlippedByte_Is401_AndTheHookNeverRuns()
     {
-        var body = PresendBody();
-        var (strict, _) = MakeClient();
-        var (legacy, _) = MakeClient(allowLegacy: true);
+        var (client, _) = MakeClient();
+        var ran = false;
+        client.PostSend = (_, _) => { ran = true; return Task.CompletedTask; };
+        var request = Sealed("postsend", PostSendJson);
+        request.Envelope[40] ^= 1;
 
-        var rejected = await strict.HandlePresendWebhookAsync(new MemoryStream(body), Sign(body), Ct);
-        var accepted = await legacy.HandlePresendWebhookAsync(new MemoryStream(body), Sign(body), Ct);
+        var result = await client.HandlePostSendWebhookAsync(new MemoryStream(request.Envelope), request.Headers, Ct);
 
-        Assert.Equal(401, rejected.StatusCode);
-        Assert.Equal(200, accepted.StatusCode);
+        Assert.Equal(401, result.StatusCode);
+        Assert.False(ran);
     }
 
     [Fact]
     public async Task Webhooks_OversizedBody_Is413()
     {
         var (client, _) = MakeClient(maxBody: 64);
-        var body = PresendBody();
+        var request = Sealed("postsend", PresendJson());
 
-        var result = await client.HandlePostSendWebhookAsync(new MemoryStream(body), V2(body, DateTimeOffset.UtcNow), Ct);
+        var result = await client.HandlePostSendWebhookAsync(new MemoryStream(request.Envelope), request.Headers, Ct);
 
         Assert.Equal(413, result.StatusCode);
     }
@@ -1173,9 +1200,9 @@ public class DotwireHostClientSecurityTests
         var roomId = Guid.NewGuid();
         ErasureNotice? seen = null;
         client.Erasure = (notice, _) => { seen = notice; return Task.CompletedTask; };
-        var body = Encoding.UTF8.GetBytes($$"""{"event":"user.erased","time":"2026-01-01T00:00:00Z","userId":"user-1","mode":"anonymize","erasureId":3,"status":"partial","messages":[{"roomId":"{{roomId}}","seq":4}]}""");
+        var request = Sealed("erasure", $$"""{"event":"user.erased","time":"2026-01-01T00:00:00Z","userId":"user-1","mode":"anonymize","erasureId":3,"status":"partial","messages":[{"roomId":"{{roomId}}","seq":4}]}""");
 
-        var result = await client.HandleErasureWebhookAsync(new MemoryStream(body), V2(body, DateTimeOffset.UtcNow), Ct);
+        var result = await client.HandleErasureWebhookAsync(new MemoryStream(request.Envelope), request.Headers, Ct);
 
         Assert.Equal(200, result.StatusCode);
         Assert.NotNull(seen);
@@ -1193,9 +1220,9 @@ public class DotwireHostClientSecurityTests
         var (client, _) = MakeClient();
         var invoked = false;
         client.Erasure = (_, _) => { invoked = true; return Task.CompletedTask; };
-        var body = ErasureBody();
+        var request = Sealed("postsend", "{}");
 
-        var result = await client.HandleErasureWebhookAsync(new MemoryStream(body), V2(Encoding.UTF8.GetBytes("{}"), DateTimeOffset.UtcNow), Ct);
+        var result = await client.HandleErasureWebhookAsync(new MemoryStream(request.Envelope), request.Headers, Ct);
 
         Assert.Equal(401, result.StatusCode);
         Assert.False(invoked);
@@ -1215,9 +1242,9 @@ public class DotwireHostClientSecurityTests
     {
         var (client, _) = MakeClient();
         client.Erasure = (_, _) => throw new InvalidOperationException("store down");
-        var body = ErasureBody();
+        var request = Sealed("erasure", Encoding.UTF8.GetString(ErasureBody()));
 
-        var result = await client.HandleErasureWebhookAsync(new MemoryStream(body), V2(body, DateTimeOffset.UtcNow), Ct);
+        var result = await client.HandleErasureWebhookAsync(new MemoryStream(request.Envelope), request.Headers, Ct);
 
         Assert.Equal(500, result.StatusCode);
     }

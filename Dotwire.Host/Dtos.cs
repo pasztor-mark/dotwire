@@ -197,10 +197,9 @@ public sealed record PostSendContext(Guid RoomId, ulong Seq, DateTimeOffset Time
 public sealed record ClientSendResult(int StatusCode, string Json, SendMessageResult? Ack, string? ErrorCode, string? Reason);
 
 /// <summary>The exact HTTP response for a presend/postsend webhook call routed through the host.</summary>
-public sealed record WebhookResult(int StatusCode, string Json);
+public sealed record WebhookResult(int StatusCode, string ContentType, byte[] Body);
 
-public sealed record WebhookHeaders(string? Signature, string? Timestamp = null, string? SignatureV2 = null);
-
+public sealed record WebhookHeaders(string? Timestamp);
 // ---- Wire DTOs (server shapes; internal, not part of the public surface) ----
 
 internal sealed record ClientSendRequest(Guid RoomId, string Content, string? IdempotencyKey = null);
@@ -216,6 +215,23 @@ internal sealed record SendMessageRequestDto(string Content);
 internal sealed record InjectMessageRequestDto(string? Content, string? SenderId);
 
 internal sealed record SetRetentionRequestDto(int MessagesDays);
+
+internal sealed record JwsHeaderDto(string Alg, string Kid, string Typ);
+
+internal sealed record TokenClaimsDto(
+    string Iss,
+    string Sub,
+    string Aud,
+    long Iat,
+    long Nbf,
+    long Exp,
+    [property: JsonPropertyName("dw:role")]
+    string Role,
+    [property: JsonPropertyName("dw:name"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Name,
+    [property: JsonPropertyName("dw:actor"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Actor
+);
 
 /// <summary>Presend webhook request body sent by the server (spec §3.8).</summary>
 internal sealed record PresendWebhookRequestDto(Guid RoomId, string SenderId, string Content, DateTimeOffset Time, string Source);
@@ -312,4 +328,6 @@ internal sealed record MessagesErasedDto(Guid RoomId, string Mode, ulong[] Seqs)
 [JsonSerializable(typeof(ErasureStatus[]))]
 [JsonSerializable(typeof(ErasedMessageRef))]
 [JsonSerializable(typeof(ErasureNotice))]
+[JsonSerializable(typeof(JwsHeaderDto))]
+[JsonSerializable(typeof(TokenClaimsDto))]
 internal partial class DotwireHostJsonContext : JsonSerializerContext;

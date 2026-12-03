@@ -15,7 +15,7 @@ public sealed partial class DotwireHostClient : IDotwireHostClient
     private readonly HttpClient _http;
     private readonly DotwireTokenSigner _signer;
     private readonly DotwireHostOptions _options;
-
+    private readonly byte[]? _webhookSecret;
     private readonly CachedToken _adminToken;
     private readonly CachedToken _auditorToken;
 
@@ -27,6 +27,9 @@ public sealed partial class DotwireHostClient : IDotwireHostClient
         _http = http;
         _signer = signer;
         _options = options;
+        _webhookSecret = options.WebhookSecret is null
+            ? null
+            : WebhookEnvelope.DecodeSecret(options.WebhookSecret, "DotwireHostOptions.WebhookSecret");
         _adminToken = new CachedToken(() => _signer.MintToken(_options.AdminUserId, "admin", ttl: _options.DefaultTokenTtl), _options.DefaultTokenTtl);
         _auditorToken = new CachedToken(() => _signer.MintToken(_options.AuditorUserId, "auditor", ttl: _options.DefaultTokenTtl), _options.DefaultTokenTtl);
     }
@@ -46,9 +49,24 @@ public sealed partial class DotwireHostClient : IDotwireHostClient
     /// <inheritdoc />
     public DotwireRoom Room(Guid roomId) => new(this, roomId);
 
-    private string MintMemberCallToken(string userId, string role) =>
-        _signer.MintToken(userId, role, ttl: _options.DefaultTokenTtl, actor: _options.AdminUserId);
+    private const int MaxCachedMemberTokens = 1024;
 
+    private readonly ConcurrentDictionary<(string UserId, string Role, string Actor), CachedToken> _memberTokens = new();
+
+    private string MintMemberCallToken(string userId, string role)
+    {
+        var key = (userId, role, _options.AdminUserId);
+        if (!_memberTokens.TryGetValue(key, out var cached))
+        {
+            if (_memberTokens.Count >= MaxCachedMemberTokens)
+                _memberTokens.Clear();
+            cached = _memberTokens.GetOrAdd(key, k => new CachedToken(
+                () => _signer.MintToken(k.UserId, k.Role, ttl: _options.DefaultTokenTtl, actor: k.Actor),
+                _options.DefaultTokenTtl));
+        }
+
+        return cached.Get();
+    }
     private string AdminToken() => _adminToken.Get();
 
     private string AuditorToken() => _auditorToken.Get();
