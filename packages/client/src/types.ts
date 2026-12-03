@@ -9,6 +9,7 @@ export type ConnectionState =
 
 export interface DotwireClientOptions {
   baseUrl: string;
+  realtimeUrl?: string;
   /** GET, `credentials: 'include'`, expects `{ token }`. One of this or `getAccessToken` is required. */
   tokenUrl?: string;
   /** Escape hatch: caller owns caching/refresh. One of this or `tokenUrl` is required. */
