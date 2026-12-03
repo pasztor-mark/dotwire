@@ -13,6 +13,38 @@
 
 **[Key highlights](#key-highlights) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Official SDKs](#official-sdks) · [Docs](#docs) · [Contributing](#contributing) · [License](#license)**
 
+# IMPORTANT!
+## About the Joint Statement on Recent Advances in Cryptographic and Cybersecurity Capabilities
+I'm working on migrating encryption, per the CISA guidance. expect many breaking changes. DO NOT set up a fresh instance for your project until this message clears, I'm sure it can wait another week. Working on a fix asap. Thank you
+## Expected breaking changes
+
+### Tokens and auth
+
+1. RS256 is removed. Tokens must be signed with `SLH-DSA-SHA2-256s`, so hosts generate new signing keys. `kid` is still required.
+2. `Auth:JwksUrl` and `Auth:AllowInsecureJwksUrl` are removed. Verification keys come only from inline public keys in config. Rotating a key means a config change and a reload.
+3. Tokens grow to about 40 KB. Reverse proxies must accept headers and request lines of 64 KB or more. The bundled `haproxy.cfg` and Kestrel limits get updated.
+4. Host SDK signers take an SLH-DSA private key. Minting a token costs about 0.25–0.3 s of CPU, so hosts should cache tokens until they're close to expiry instead of minting one per request.
+5. Runtime requirements go up. The .NET host SDK needs Linux with OpenSSL 3.5 or later; macOS doesn't support SLH-DSA, and Windows isn't verified yet. `@dotwire/host` needs a Node built with OpenSSL 3.5 or later, so the `engines` field moves up from `>=22`. Verified on Node 26.
+
+### Sending
+
+6. Hub sends are on by default, both `Dotwire:HubSend:Enabled` on the server and `hubSend` in `@dotwire/client`. Gateway nodes must be able to reach the webhook URLs.
+7. Hub sends check role and membership on every send. Role changes now apply immediately instead of at the next sweep. That's a change in behavior, in the safer direction.
+
+### Webhooks
+
+8. Webhook bodies are encrypted with AES-256-GCM, using a key derived from the webhook secret. Hand-written receivers must decrypt; the SDKs do it automatically.
+9. Presend replies must be signed and encrypted. An unsigned reply counts as "webhook unavailable", so the presend fail policy decides what happens.
+10. The legacy `X-Dotwire-Signature` header and unsigned webhooks are removed, and webhook secrets must be at least 32 random bytes.
+
+### Deployment and TLS
+
+11. The container base image moves to Ubuntu 26.04 for OpenSSL 3.5.
+12. TLS key exchange is post-quantum hybrid only (`X25519MLKEM768`). Postgres, NATS, webhook receivers and browsers that can't negotiate it get refused.
+13. Running dotwire or the .NET host natively on a Mac is not supported, since .NET 10 and 11 don't support the new signature algorithm on macOS. Use Docker.
+14. Production refuses to start unless Postgres uses `SslMode=VerifyFull` and NATS uses TLS.
+
+
 dotwire is a compliance-first, self-hosted chat backend. You embed it in your own application: your app keeps owning its users and signs the JWTs, and dotwire verifies them and handles realtime delivery, message persistence and ordering. Every admin and compliance action lands in a hash-chained, tamper-evident audit log, and legal holds, retention, redaction, account erasure and DSAR export ship in the free, Apache-2.0 build, where many chat vendors sell them as an Enterprise tier. It ships APIs and SDKs, not a chat UI, so you build the interface your product needs.
 
 dotwire is compliance-ready, not certified: it gives you the technical controls, and certification attaches to your deployment and organization. [COMPLIANCE.md](COMPLIANCE.md) maps each control to SOC 2, ISO 27001, HIPAA, GDPR and more, with its limitations, and the [compliance comparison](https://dotwire.dev/docs/concepts/compliance-comparison) sets it against Stream, Sendbird, Matrix, Mattermost and others.
@@ -28,7 +60,7 @@ Try [dotwire in your browser](https://demo.dotwire.dev) (Next.js +
 `@dotwire/react`). Pass a Turnstile check, get a random name, create a private room, and share
 the invite code with a friend or a second tab. You get realtime messages, typing indicators,
 presence, and a live panel of dotwire's own OpenTelemetry metrics (msg/s, p50/p99 send latency,
-fanout lag, connections).
+fanout lag, connections). **Note:** The demo might become unavailable until encryption is migrated to new, safer standards per the CISA guidance.
 
 ![Demo: two dotwire chat clients exchanging messages next to the Grafana metrics dashboard](docs/banners/demo-2x.gif)
 
