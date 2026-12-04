@@ -1,6 +1,6 @@
 services:
   dotwire:
-    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.7.0}
+    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.7.1}
     build:
       context: .
       dockerfile: dotwire/Dockerfile

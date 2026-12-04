@@ -618,4 +618,26 @@ public class HttpPipelineSecurityTests(WebApplicationFactory<Program> factory) :
 
         Assert.Equal(HttpStatusCode.TooManyRequests, response.StatusCode);
     }
+
+    [Theory]
+    [InlineData("a%2Fb", "member")]
+    [InlineData("a%2fb", "member")]
+    [InlineData("a%252Fb", "auditor")]
+    [InlineData("tenant%2Fteam%2Fuser", "admin")]
+    public async Task UserIdRouteValue_DecodesEncodedSlashUnambiguously(string segment, string expectedRole)
+    {
+        var (app, store) = App(b => b.UseSetting("urls", "http://127.0.0.1:0"));
+        store.Roles["a1"] = "admin";
+        store.Roles["a/b"] = "member";
+        store.Roles["a%2Fb"] = "auditor";
+        store.Roles["tenant/team/user"] = "admin";
+        app.UseKestrel();
+
+        var response = await WithToken(app.CreateClient(), TestTokens.Mint("a1", role: "admin"))
+            .GetAsync($"/admin/users/{segment}/role", Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = await response.Content.ReadFromJsonAsync<UserRoleResponse>(Ct);
+        Assert.Equal(expectedRole, body!.Role);
+    }
 }

@@ -15,9 +15,9 @@ internal sealed class SlhDsaSignatureProvider(SlhDsaSecurityKey key, string algo
     }
 
     public override bool Verify(byte[] input, byte[] signature)
-        => key.Key.VerifyData(input, signature);
+        => key.Verify(input, signature);
 
     public override bool Verify(byte[] input, int inputOffset, int inputLength, byte[] signature, int signatureOffset,
-        int signatureLength) => key.Key.VerifyData(input.AsSpan(inputOffset, inputLength),
+        int signatureLength) => key.Verify(input.AsSpan(inputOffset, inputLength),
         signature.AsSpan(signatureOffset, signatureLength));
 }
