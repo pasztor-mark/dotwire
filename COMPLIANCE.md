@@ -30,7 +30,8 @@ the doc section linked.
   receivers, uses TLS 1.3 with the hybrid `X25519MLKEM768` key exchange only; peers without it are
   refused. Outside `Development`, startup refuses unless Postgres connections use
   `SslMode=VerifyFull`, every NATS URL is `tls://`, webhook URLs are `https`, and dotwire has an
-  HTTPS endpoint with plain HTTP bound to loopback only. Certificates, their CA and their renewal
+  HTTPS endpoint with plain HTTP bound to loopback only. Postgres GSSAPI (Kerberos) session encryption is always
+  disabled, so it can't take the place of TLS. Certificates, their CA and their renewal
   remain a host deployment concern (see "Shared responsibility matrix" below). The bundled
   `compose.yaml` and `compose.multinode.yaml` run in `Development`, plain HTTP on loopback, for
   local use only; `compose.tls.yaml` and `compose.multinode.tls.yaml` are reference TLS

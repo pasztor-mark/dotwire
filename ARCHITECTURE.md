@@ -571,6 +571,11 @@ there is no excuse to relax them under schedule pressure.
     `Nats:TlsCaFile`), webhook URLs are `https`, at least one HTTPS endpoint has a certificate, and
     plain HTTP is bound only to `127.0.0.1`, `[::1]` or `localhost`. Each refusal is logged at
     `Critical` before the process exits.
+  - **No GSSAPI session encryption.** Every Postgres connection is built with
+    `GssEncryptionMode=Disable`, overriding the connection string and `PGGSSENCMODE`. Npgsql
+    otherwise prefers Kerberos encryption and, when it succeeds, skips TLS even with
+    `SslMode=VerifyFull`, which would bypass the `X25519MLKEM768` requirement. The image ships no
+    `libgssapi_krb5`; don't add it.
   - **PostgreSQL 18+ is required**, with `ssl_groups = 'X25519MLKEM768'` in production; PostgreSQL
     17 can't negotiate the group (tested). Managed Postgres that doesn't offer PostgreSQL 18 or
     doesn't expose `ssl_groups` is unsupported. When the migrating node's startup handshake fails,

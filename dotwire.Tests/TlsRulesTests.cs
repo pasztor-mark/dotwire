@@ -1,5 +1,6 @@
 using Dotwire.Configuration;
 using Microsoft.Extensions.Configuration;
+using Npgsql;
 using Xunit;
 
 namespace dotwire.Tests;
@@ -26,6 +27,17 @@ public class TlsRulesTests
 
         Assert.Contains("ConnectionStrings:PostgresWrite", ex.Message);
         Assert.DoesNotContain("hunter2", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("Host=db;Password=hunter2;SslMode=VerifyFull")]
+    [InlineData("Host=db;Password=hunter2;SslMode=VerifyFull;GSS Encryption Mode=Require")]
+    [InlineData("Host=db;Password=hunter2;GssEncryptionMode=Prefer")]
+    public void PostgresBuilder_AlwaysDisablesGssEncryption(string connectionString)
+    {
+        var builder = Dotwire.Data.PostgresDataSources.Builder(connectionString, "read");
+
+        Assert.Equal(GssEncryptionMode.Disable, builder.ConnectionStringBuilder.GssEncryptionMode);
     }
 
     [Theory]

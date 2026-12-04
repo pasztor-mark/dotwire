@@ -334,8 +334,7 @@ try
         if (retentionDays.HasValue)
         {
             await using var dataSource =
-                new NpgsqlDataSourceBuilder(RequireConnectionString(app.Configuration, "PostgresMigrator"))
-                    { Name = "migrator" }.Build();
+                PostgresDataSources.Builder(RequireConnectionString(app.Configuration, "PostgresMigrator"), "migrator").Build();
             await using var conn = await dataSource.OpenConnectionAsync();
             await using var cmd = new NpgsqlCommand("SELECT set_message_retention($1)", conn);
             cmd.Parameters.AddWithValue(retentionDays.Value);
@@ -344,8 +343,7 @@ try
 
         {
             await using var dataSource =
-                new NpgsqlDataSourceBuilder(RequireConnectionString(app.Configuration, "PostgresMigrator"))
-                    { Name = "migrator" }.Build();
+                PostgresDataSources.Builder(RequireConnectionString(app.Configuration, "PostgresMigrator"), "migrator").Build();
             await using var conn = await dataSource.OpenConnectionAsync();
             await using var cmd = new NpgsqlCommand("SELECT set_access_log_retention($1)", conn);
             cmd.Parameters.AddWithValue(app.Services.GetRequiredService<IOptions<AccessLogOptions>>().Value
@@ -357,8 +355,7 @@ try
         if (compressionDays.HasValue)
         {
             await using var dataSource =
-                new NpgsqlDataSourceBuilder(RequireConnectionString(app.Configuration, "PostgresMigrator"))
-                    { Name = "migrator" }.Build();
+                PostgresDataSources.Builder(RequireConnectionString(app.Configuration, "PostgresMigrator"), "migrator").Build();
             await using var conn = await dataSource.OpenConnectionAsync();
             await MessageCompression.ApplyAsync(
                 conn,

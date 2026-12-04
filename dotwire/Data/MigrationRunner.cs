@@ -33,7 +33,7 @@ public static class MigrationRunner
                 "Postgres:AppRolePassword must be set (POSTGRES_APP_PASSWORD in .env) . " +
                 "migrations maintain the dotwire_app login and the runtime pools connect as it.");
 
-        await using var dataSource = new NpgsqlDataSourceBuilder(migratorConnectionString) { Name = "migrator" }.Build();
+        await using var dataSource = PostgresDataSources.Builder(migratorConnectionString, "migrator").Build();
         await using var conn = await OpenWithRetryAsync(dataSource, logger, ct);
 
         await ExecAsync(conn, $"SELECT pg_advisory_lock({AdvisoryLockKey})", ct);
