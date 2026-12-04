@@ -13,43 +13,70 @@
 
 **[Key highlights](#key-highlights) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Official SDKs](#official-sdks) · [Docs](#docs) · [Contributing](#contributing) · [License](#license)**
 
-# IMPORTANT!
-## About the Joint Statement on Recent Advances in Cryptographic and Cybersecurity Capabilities
-I'm working on migrating encryption, per the CISA guidance. expect many breaking changes. DO NOT set up a fresh instance for your project until this message clears, I'm sure it can wait another week. Working on a fix asap. Thank you
-## Expected breaking changes
+## Important! v0.7.0 is a breaking security release
+
+On December 2, 2026, the Office of the National Cyber Director, the NSA and CISA issued a
+[joint statement](https://www.whitehouse.gov/wp-content/uploads/2026/12/Encryption-Statement.pdf):
+frontier AI models have made discoveries that "impact the security of some cryptography currently
+in use". The agencies assess that this is not "an immediate and widespread threat", and urge
+industry to "expeditiously upgrade" its infrastructure. The statement doesn't name the affected
+algorithms. I assumed the worst case: RSA and elliptic-curve cryptography are broken. From
+v0.7.0, every security-relevant part of dotwire rests on hash functions and AES, or on hybrid
+post-quantum key exchange. The reasoning and remaining risks are in
+[COMPLIANCE.md, "Post-quantum posture"](COMPLIANCE.md).
+
+
+There is no compatibility mode: servers, host backends and frontends upgrade together, with
+downtime. Follow [UPGRADING.md](UPGRADING.md), v0.7.0.
+
+If you need to stay on RSA-based tokens, v0.6.0 is the last release that supports them, though I don't recommend it.
+v0.6 gets no further fixes, including security fixes.
+
 
 ### Tokens and auth
 
-1. RS256 is removed. Tokens must be signed with `SLH-DSA-SHA2-256s`, so hosts generate new signing keys. `kid` is still required.
-2. `Auth:JwksUrl` and `Auth:AllowInsecureJwksUrl` are removed. Verification keys come only from inline public keys in config. Rotating a key means a config change and a reload.
-3. Tokens grow to about 40 KB. Reverse proxies must accept headers and request lines of 64 KB or more. The bundled `haproxy.cfg` and Kestrel limits get updated.
-4. Host SDK signers take an SLH-DSA private key. Minting a token costs about 0.25–0.3 s of CPU, so hosts should cache tokens until they're close to expiry instead of minting one per request.
-5. Runtime requirements go up. The .NET host SDK needs Linux with OpenSSL 3.5 or later; macOS doesn't support SLH-DSA, and Windows isn't verified yet. `@dotwire/host` needs a Node built with OpenSSL 3.5 or later, so the `engines` field moves up from `>=22`. Verified on Node 26.
+1. RS256 is removed. Hosts sign tokens with SLH-DSA (`SLH-DSA-SHA2-256s`, recommended, or
+   `-128s`) and generate new keys. `kid` is still required, and each key fixes which variant it accepts.
+2. JWKS URLs are removed. Verification keys are inline public keys in config; changing them needs a restart.
+3. A 256s token is about 40 KB (128s: about 11 KB). Anything in front of dotwire must be a TCP
+   passthrough proxy; the bundled HAProxy configs are.
+4. The host SDKs take an SLH-DSA private key. Signing costs about 0.25–0.3 s of CPU, and the SDKs
+   cache tokens until they're close to expiry.
+5. Runtime requirements: the .NET host SDK needs Linux with OpenSSL 3.5+ (not macOS; Windows is
+   unverified, so use Docker there). `@dotwire/host` needs Node 24.8.0 or later.
 
 ### Sending
 
-6. Hub sends are on by default, both `Dotwire:HubSend:Enabled` on the server and `hubSend` in `@dotwire/client`. Gateway nodes must be able to reach the webhook URLs.
-7. Hub sends check role and membership on every send. Role changes now apply immediately instead of at the next sweep. That's a change in behavior, in the safer direction.
+6. Hub sends are on by default, on the server and in `@dotwire/client`. Gateway nodes must reach the webhook URLs.
+7. Hub sends check role and membership on every send, so role changes apply immediately.
+8. Clients can set `realtimeUrl` to send realtime traffic to gateway nodes.
 
 ### Webhooks
 
-8. Webhook bodies are encrypted with AES-256-GCM, using a key derived from the webhook secret. Hand-written receivers must decrypt; the SDKs do it automatically.
-9. Presend replies must be signed and encrypted. An unsigned reply counts as "webhook unavailable", so the presend fail policy decides what happens.
-10. The legacy `X-Dotwire-Signature` header and unsigned webhooks are removed, and webhook secrets must be at least 32 random bytes.
+9. Webhook bodies and presend replies are sealed with AES-256-GCM using the webhook secret. An
+   unsealed reply counts as "webhook unavailable". The SDKs handle this; hand-written receivers
+   must implement the envelope.
+10. HMAC signature headers and unsigned webhooks are removed. Webhook secrets must be at least 32 random bytes.
 
 ### Deployment and TLS
 
-11. The container base image moves to Ubuntu 26.04 for OpenSSL 3.5.
-12. TLS key exchange is post-quantum hybrid only (`X25519MLKEM768`). Postgres, NATS, webhook receivers and browsers that can't negotiate it get refused.
-13. Running dotwire or the .NET host natively on a Mac is not supported, since .NET 10 and 11 don't support the new signature algorithm on macOS. Use Docker.
-14. Production refuses to start unless Postgres uses `SslMode=VerifyFull` and NATS uses TLS.
+11. The image is based on Ubuntu 26.04 (OpenSSL 3.5). dotwire terminates TLS itself, on port 8443.
+12. Every TLS connection uses TLS 1.3 with the hybrid `X25519MLKEM768` key exchange only. Clients,
+    Postgres, NATS and webhook receivers that can't negotiate it are refused, and so are older
+    browsers and macOS's built-in curl.
+13. PostgreSQL 18 or later is required.
+14. Outside `Development`, dotwire refuses to start unless Postgres uses `SslMode=VerifyFull`, NATS
+    uses `tls://`, webhook URLs use HTTPS and plain HTTP is bound to loopback only.
+15. Running dotwire or the .NET host SDK natively on macOS isn't supported. Use Docker.
 
+
+---
 
 dotwire is a compliance-first, self-hosted chat backend. You embed it in your own application: your app keeps owning its users and signs the JWTs, and dotwire verifies them and handles realtime delivery, message persistence and ordering. Every admin and compliance action lands in a hash-chained, tamper-evident audit log, and legal holds, retention, redaction, account erasure and DSAR export ship in the free, Apache-2.0 build, where many chat vendors sell them as an Enterprise tier. It ships APIs and SDKs, not a chat UI, so you build the interface your product needs.
 
 dotwire is compliance-ready, not certified: it gives you the technical controls, and certification attaches to your deployment and organization. [COMPLIANCE.md](COMPLIANCE.md) maps each control to SOC 2, ISO 27001, HIPAA, GDPR and more, with its limitations, and the [compliance comparison](https://dotwire.dev/docs/concepts/compliance-comparison) sets it against Stream, Sendbird, Matrix, Mattermost and others.
 
-> **Early release (v0.6).** APIs and deployment guidance may still change, and dotwire isn't used in production yet, so evaluate it carefully before relying on it. Feedback and issues are welcome.
+> **Early release (v0.7).** APIs and deployment guidance may still change, and dotwire isn't used in production yet, so evaluate it carefully before relying on it. Feedback and issues are welcome.
 
 
 ---
@@ -222,13 +249,13 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the conventions to follow, how to
 
 ## TLS and post-quantum
 
-dotwire assumes RSA is broken and treats elliptic curves the same way, treats lattice schemes as unproven, and trusts only SHA-2 and AES ([COMPLIANCE.md, "Post-quantum posture"](COMPLIANCE.md#post-quantum-posture)).
+dotwire assumes RSA is broken and treats elliptic curves the same way, treats lattice schemes as unproven, and so uses ML-KEM only inside the hybrid TLS key exchange; tokens, webhooks and stored data rest on SHA-2 and AES alone ([COMPLIANCE.md, "Post-quantum posture"](COMPLIANCE.md#post-quantum-posture)).
 
 * **Tokens** are SLH-DSA signatures (`SLH-DSA-SHA2-256s` by default, `-128s` for L7 edges), verified against inline public keys only. A 256s token is about 40 KB, so hosts cache tokens and members send over the hub. See [AUTH.md](AUTH.md).
 * **TLS** is terminated by dotwire itself, TLS 1.3 with `X25519MLKEM768` only, on every connection it accepts or makes. Configure the certificate on the Kestrel endpoint (`Kestrel__Endpoints__Https__Certificate__Path` / `__KeyPath`, ECDSA P-384 recommended) so a renewed certificate reloads without a restart.
 * **Production guard:** outside `Development`, startup refuses without `SslMode=VerifyFull` Postgres, `tls://` NATS, `https` webhooks and an HTTPS endpoint, with plain HTTP only on loopback. **PostgreSQL 18+** with `ssl_groups = 'X25519MLKEM768'` is required; managed Postgres without it is unsupported.
 * **Proxies** must be TCP passthrough. Multinode routes by SNI hostname, and clients set `realtimeUrl` to the gateway hostname. See [ARCHITECTURE.md, "Deployment posture"](ARCHITECTURE.md).
-* **Platform:** dotwire and `Dotwire.Host` need Linux with OpenSSL 3.5+ (the image is Ubuntu 26.04); on macOS and Windows, run them in Docker. `@dotwire/host` needs Node 24.8+. macOS's system `curl` can't connect; use a curl built on OpenSSL 3.5+.
+* **Platform:** dotwire and `Dotwire.Host` need Linux with OpenSSL 3.5+ (the image is Ubuntu 26.04); macOS isn't supported and Windows is unverified, so run them in Docker there. `@dotwire/host` needs Node 24.8+. macOS's system `curl` can't connect; use a curl built on OpenSSL 3.5+.
 * **Recommended hardening:** `Auth__MaxTokenLifetimeMinutes` of `15` or less, and dotwire's internal links (Postgres, NATS, node to node) inside WireGuard with a `PresharedKey`, which keeps them safe even if certificates are forged or both X25519 and ML-KEM fall. WireGuard without a preshared key doesn't help here.
 * **Reference overlays** (optional tooling, local ECDSA P-384 CA from `tls/certs.sh`):
 
