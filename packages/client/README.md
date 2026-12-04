@@ -259,7 +259,7 @@ export function useChatRoom(roomId: string, fetchToken: () => Promise<string>) {
 
 | Method / Property | Return Type | Description |
 | :--- | :--- | :--- |
-| `new DotwireClient(options)` | `DotwireClient` | Initializes client with baseUrl, token factory, and options. |
+| `new DotwireClient(options)` | `DotwireClient` | Initializes client with `baseUrl`, optional `realtimeUrl`, token factory, and options. |
 | `room(roomId)` | `DotwireRoomHandle` | Returns a scoped room handle for the specified room UUID. |
 | `connect()` | `Promise<void>` | Manually initiates the SignalR connection. |
 | `disconnect()` | `Promise<void>` | Closes the connection and leaves all rooms. |
@@ -304,13 +304,36 @@ reconnect) happen internally; consumers just see `onMessage` fire once per new s
 
 ### Sending over the hub (`hubSend`)
 
-Opt in with `new DotwireClient({ ..., hubSend: true })` to send over the SignalR connection
-instead of REST. The hub path is used only while the client is connected and the room is
-subscribed, and never when `sendUrl` is set; otherwise `sendMessage` uses REST as before. The
-server must run with `Dotwire:HubSend:Enabled=true`; if it does not, the client falls back to
-REST. Domain errors (`Forbidden`, `RateLimited`, `PresendRejected`, ...) are never retried over
+`hubSend` defaults to `true` (since 0.7.0): `sendMessage` goes over the open SignalR connection
+while the client is connected and the room is subscribed, so the ~40 KB token crosses the wire
+once per connection instead of once per message. It uses REST when the client is not connected or
+not subscribed, and always when `sendUrl` is set. The server checks role and membership on every
+hub send, as it does for REST. `Dotwire:HubSend:Enabled` also defaults to `true` on the server; if
+it is off, the client falls back to REST. Set `hubSend: false` to send everything over REST. Domain errors (`Forbidden`, `RateLimited`, `PresendRejected`, ...) are never retried over
 REST and reject with the same `DotwireClientError` kinds. The idempotency key and
 `timeoutMs` behave as on REST.
+
+### Multinode (`realtimeUrl`)
+
+When dotwire's gateways and API nodes have separate hostnames (the TLS reference routes
+`rt.<domain>` to gateways and `api.<domain>` to API nodes by SNI), set `realtimeUrl` to the gateway
+hostname. The SignalR hub connects to `realtimeUrl`; history, participants and the REST send
+fallback stay on `baseUrl`. Unset, `realtimeUrl` falls back to `baseUrl`, so single-node
+deployments set nothing. The plain dev cluster (`compose.multinode.yaml`) routes by port instead:
+`baseUrl: 'http://localhost:8080'`, `realtimeUrl: 'http://localhost:8081'`.
+
+```typescript
+const client = new DotwireClient({
+  baseUrl: 'https://api.chat.example.com',
+  realtimeUrl: 'https://rt.chat.example.com',
+  tokenUrl: '/api/auth/token'
+});
+```
+
+Tokens signed with 256s keys are about 40 KB and travel in the WebSocket URL
+(`?access_token=`). Current desktop browsers have no practical limit there, but browsers (desktop
+and mobile) have not been tested with 256s tokens yet; if a browser or proxy in your path rejects
+the URL, have the host switch to 128s keys (about 11 KB).
 
 ### Errors
 

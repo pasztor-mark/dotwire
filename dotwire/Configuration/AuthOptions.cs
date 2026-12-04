@@ -8,7 +8,7 @@ public sealed class AuthOptions
 
     public string Audience { get; set; } = "";
 
-    /// <summary>RSA NO LONGER SUPPORTED!</summary>
+    /// <summary>SLH-DSA public keys (SPKI PEM) by <c>kid</c>; the key's variant fixes the accepted <c>alg</c>.</summary>
     public Dictionary<string, string> Keys { get; set; } = new();
 
     public int ClockSkewSeconds { get; set; } = 30;

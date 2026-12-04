@@ -237,26 +237,17 @@ public class WebhookComposeTests
     }
 
     [Fact]
-    public async Task Presend_Signature_IsSentAndValid()
+    public async Task Presend_IsSealedForTheSharedSecret()
     {
-        const string secret = "test-secret";
-        string? capturedSignature = null;
-        byte[]? capturedBody = null;
+        StubRequest? captured = null;
         await using var stub = new StubWebhookServer(req =>
         {
-            capturedSignature = req.Raw.Headers["X-Dotwire-Signature"];
-            using var ms = new MemoryStream();
-            req.Raw.InputStream.CopyTo(ms);
-            capturedBody = ms.ToArray();
+            captured = req;
             return (200, """{"allow":true}""");
         });
-        await using var factory = BuildFactory(s =>
-        {
-            s.UseSetting("Dotwire:Webhooks:Presend:Url", stub.Url);
-            s.UseSetting("Dotwire:Webhooks:Secret", secret);
-        });
+        await using var factory = BuildFactory(s => s.UseSetting("Dotwire:Webhooks:Presend:Url", stub.Url));
         var roomId = Guid.NewGuid();
-        var sub = $"wh-sig-{Guid.NewGuid():N}";
+        var sub = $"wh-seal-{Guid.NewGuid():N}";
         await using var _ = await SeedMemberAsync(sub, roomId);
 
         var client = factory.CreateClient();
@@ -264,11 +255,13 @@ public class WebhookComposeTests
         var response = await client.PostAsJsonAsync($"/rooms/{roomId}/messages", new { content = "hi" }, TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
 
-        Assert.NotNull(capturedSignature);
-        Assert.StartsWith("sha256=", capturedSignature);
-        var expectedHash = Convert.ToHexStringLower(
-            HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), capturedBody!));
-        Assert.Equal($"sha256={expectedHash}", capturedSignature);
+        Assert.NotNull(captured);
+        Assert.Equal("presend", captured.Raw.Headers["X-Dotwire-Event"]);
+        Assert.Equal("application/octet-stream", captured.Raw.ContentType);
+        Assert.NotNull(captured.Json);
+        var payload = System.Text.Json.JsonSerializer.Deserialize(captured.Json, DotwireJsonContext.Default.PresendWebhookRequest);
+        Assert.Equal(roomId, payload!.RoomId);
+        Assert.Equal("hi", payload.Content);
     }
 
     [Fact]
@@ -304,9 +297,7 @@ public class WebhookComposeTests
         var received = new TaskCompletionSource<PostSendWebhookRequest>();
         await using var stub = new StubWebhookServer(req =>
         {
-            using var ms = new MemoryStream();
-            req.Raw.InputStream.CopyTo(ms);
-            var payload = System.Text.Json.JsonSerializer.Deserialize(ms.ToArray(), DotwireJsonContext.Default.PostSendWebhookRequest);
+            var payload = req.Json is null ? null : System.Text.Json.JsonSerializer.Deserialize(req.Json, DotwireJsonContext.Default.PostSendWebhookRequest);
             if (payload is not null)
                 received.TrySetResult(payload);
             return (200, "{}");
@@ -455,24 +446,20 @@ public class WebhookComposeTests
     }
 
     [Fact]
-    public async Task ErasureNotice_Delivered_Signed()
+    public async Task ErasureNotice_Delivered_Sealed()
     {
-        const string secret = "erasure-test-secret";
         var iso = ErasureIsolation.Create();
-        var received = new TaskCompletionSource<(string? Signature, string? Timestamp, byte[] Body)>();
+        var received = new TaskCompletionSource<(string? Event, byte[]? Body)>();
         try
         {
             await using var stub = new StubWebhookServer(req =>
             {
-                using var ms = new MemoryStream();
-                req.Raw.InputStream.CopyTo(ms);
-                received.TrySetResult((req.Raw.Headers["X-Dotwire-Signature-V2"], req.Raw.Headers["X-Dotwire-Timestamp"], ms.ToArray()));
+                received.TrySetResult((req.Raw.Headers["X-Dotwire-Event"], req.Json));
                 return (200, "{}");
             });
             await using var factory = BuildFactory(s =>
             {
                 s.UseSetting("Dotwire:Webhooks:Erasure:Url", stub.Url);
-                s.UseSetting("Dotwire:Webhooks:Secret", secret);
                 iso.Apply(s);
             });
 
@@ -482,14 +469,10 @@ public class WebhookComposeTests
 
             var completed = await Task.WhenAny(received.Task, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
             Assert.Same(received.Task, completed);
-            var (signature, timestamp, body) = await received.Task;
+            var (eventName, body) = await received.Task;
 
-            Assert.NotNull(timestamp);
-            Assert.NotNull(signature);
-            var signed = Encoding.UTF8.GetBytes(timestamp + ".").Concat(body).ToArray();
-            var expected = $"sha256={Convert.ToHexStringLower(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), signed))}";
-            Assert.Equal(expected, signature);
-
+            Assert.Equal("erasure", eventName);
+            Assert.NotNull(body);
             var notice = System.Text.Json.JsonSerializer.Deserialize(body, DotwireJsonContext.Default.ErasureNotice);
             Assert.Equal("message.redacted", notice!.Event);
             Assert.Equal(roomId, notice.RoomId);
@@ -511,9 +494,7 @@ public class WebhookComposeTests
         {
             await using var stub = new StubWebhookServer(req =>
             {
-                using var ms = new MemoryStream();
-                req.Raw.InputStream.CopyTo(ms);
-                bodies.Enqueue(ms.ToArray());
+                bodies.Enqueue(req.Json!);
                 if (bodies.Count == 1)
                     return (500, "{}");
                 secondDelivery.TrySetResult();
@@ -534,6 +515,7 @@ public class WebhookComposeTests
 
             Assert.Equal(2, bodies.Count);
             var list = bodies.ToArray();
+            Assert.NotNull(list[0]);
             Assert.Equal(list[0], list[1]);
         }
         finally

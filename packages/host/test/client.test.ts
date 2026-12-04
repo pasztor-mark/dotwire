@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPublicKey, generateKeyPairSync, verify } from 'node:crypto';
-import { decodeJwt } from 'jose';
 import { DotwireHostClient } from '../src/client.js';
 import { DotwireApiError, PostSendError, PresendRejectedError } from '../src/errors.js';
 import { baseConfig, createFakeFetch, createRoutedFetch, jsonRes, type RecordedCall } from './helpers.js';
 import { DotwireTokenSigner, parseTtl } from '../src/signer.js';
 import { generateTestKeys, TEST_PUBLIC_KEY_PEM } from './keys.js';
+
+const decodeJwt = (token: string): Record<string, any> => JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+
 function bearerToken(call: RecordedCall): string {
   const auth = call.headers.authorization ?? call.headers.Authorization;
   assert.ok(auth, 'expected an Authorization header');

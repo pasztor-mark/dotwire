@@ -11,13 +11,19 @@ Official Node.js & TypeScript Host SDK for **dotwire**, providing JWT token mint
 
 ## Features
 
-- **RS256 JWT Token Minting:** Generates standard Dotwire access tokens signed with your application's private key.
+- **SLH-DSA Token Minting:** Generates dotwire access tokens signed with your application's SLH-DSA (FIPS 205) private key, using `node:crypto` only (no runtime dependencies).
 - **Zero Raw SQL:** Manage user roles and room memberships via dotwire's built-in Admin API without requiring direct PostgreSQL connections (`pg`).
 - **Scoped Room Handles:** High-level `host.room(roomId)` abstraction for provisioning and administration.
 - **Automated System & Bot Messages:** Send verified announcements and notifications into any room.
 - **Server-Side Message Ingestion:** Fetch paginated message history directly in backend services.
 
 ---
+
+## Requirements
+
+**Node 24.8.0 or later** (the first release with SLH-DSA in `node:crypto`); the signer throws on older
+versions. The package has no runtime dependencies. Upgrading from 0.6.0? See
+[UPGRADING.md](https://github.com/pasztor-mark/dotwire/blob/main/UPGRADING.md), v0.7.0.
 
 ## Installation
 
@@ -36,7 +42,7 @@ yarn add @dotwire/host
 ```typescript
 import { DotwireHostClient } from '@dotwire/host';
 
-// 1. Initialize host client with your RSA private key
+// 1. Initialize host client with your SLH-DSA private key (PKCS#8 PEM)
 const host = new DotwireHostClient({
   baseUrl: 'http://localhost:8080',
   privateKeyPem: process.env.DOTWIRE_PRIVATE_KEY_PEM!,
@@ -69,7 +75,17 @@ await room.sendSystemMessage('Welcome to the room!');
 
 ### 1. Token Minting
 
-Dotwire uses host-signed RS256 JWTs. The token contract specifies claims: `sub` (userId), `dw:role` (`member` | `auditor` | `admin`), and optional `dw:name`:
+dotwire uses host-signed SLH-DSA JWTs. The token contract specifies claims: `sub` (userId), `dw:role` (`member` | `auditor` | `admin`), and optional `dw:name`.
+
+**Key.** `privateKeyPem` is a PKCS#8 SLH-DSA private key of variant `SLH-DSA-SHA2-256s` (recommended) or `SLH-DSA-SHA2-128s` (for deployments behind an L7 edge such as Cloudflare). The key decides the token's `alg`; any other key, including RSA, throws in the constructor. Its public half goes into dotwire's `Auth:Keys:{keyId}`. Generate a development pair with Node 24.8+:
+
+```sh
+node -e "const {generateKeyPairSync}=require('node:crypto');const k=generateKeyPairSync('slh-dsa-sha2-256s',{publicKeyEncoding:{type:'spki',format:'pem'},privateKeyEncoding:{type:'pkcs8',format:'pem'}});require('fs').writeFileSync('dev-jwt.key',k.privateKey);require('fs').writeFileSync('dev-jwt.pub',k.publicKey)"
+```
+
+**`ttl`** (and `defaultTokenTtl`, default `"15m"`) is a whole number followed by `s`, `m`, `h` or `d`, such as `"15m"` or `"1h"`; anything else throws.
+
+**Cache tokens.** Signing a 256s token takes 0.23–0.40 s of CPU (on the libuv thread pool, so it doesn't block the event loop) and the token is about 40 KB. The client caches its own admin, auditor and per-user tokens for member-scoped calls (at most 1024, refreshed a minute before expiry), but `mintToken` signs a new token on every call. Cache the tokens you hand to browsers per user and reuse each until shortly before it expires (see the Next.js example below).
 
 ```typescript
 // Standard member token
@@ -176,6 +192,9 @@ const host = new DotwireHostClient({
   issuer: 'my-app'
 });
 
+// Signing costs a few hundred ms of CPU: reuse each user's token until a minute before expiry.
+const tokens = new Map<string, { token: string; expiresAt: number }>();
+
 export async function GET(req: Request) {
   // Verify session in your existing auth system (NextAuth, Supabase, Clerk, etc.)
   const sessionUser = await getSessionUser(req);
@@ -183,11 +202,17 @@ export async function GET(req: Request) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
+  const cached = tokens.get(sessionUser.id);
+  if (cached && cached.expiresAt - Date.now() > 60_000) {
+    return NextResponse.json({ token: cached.token });
+  }
+
   const token = await host.mintToken(sessionUser.id, {
-    role: sessionUser.role ?? 'member',
+    role: 'member',
     displayName: sessionUser.name,
-    ttl: '1h'
+    ttl: '15m'
   });
+  tokens.set(sessionUser.id, { token, expiresAt: Date.now() + 15 * 60_000 });
 
   return NextResponse.json({ token });
 }
@@ -261,7 +286,8 @@ While an erasure is open, role changes and member adds for that user answer `409
 delete the identity from your own user table.
 
 Erasure notices are delivered at least once, so the handler must be idempotent. Set `onErasure` and
-point dotwire's `Dotwire:Webhooks:Erasure:Url` at a route that calls `handleErasureWebhook(request)`.
+point dotwire's `Dotwire:Webhooks:Erasure:Url` at a route that calls `handleErasureWebhook(request)`
+(see "Webhooks" below for the envelope and the Express variant).
 Notices list `{ roomId, seq }` pairs. A `partial` notice applies `mode` to exactly those messages. A
 `completed` notice means dotwire holds no more messages from that user. Do not re-derive hold or keep
 rules in the receiver.
@@ -296,14 +322,66 @@ For room streams, `streamRoomEvents` yields `{ type: 'erased', roomId, mode, seq
 page. It carries no user id. `anonymize` means the listed senders are now `dotwire:erased`, and `delete`
 means the listed messages are gone.
 
+## Multinode (`realtimeUrl`)
+
+When gateways and API nodes have separate hostnames (the TLS reference routes `rt.<domain>` to
+gateways and `api.<domain>` to API nodes by SNI), set `realtimeUrl` to the gateway hostname.
+Only the SSE stream (`streamRoomEvents`) uses it; every REST call stays on `baseUrl`. Unset, it
+falls back to `baseUrl`.
+
+```ts
+const host = new DotwireHostClient({
+  baseUrl: 'https://api.chat.example.com',
+  realtimeUrl: 'https://rt.chat.example.com',
+  // ...issuer, keyId, privateKeyPem
+});
+```
+
+## Webhooks
+
+dotwire sends every presend, postsend and erasure body as an AES-256-GCM envelope
+(`application/octet-stream`, with `X-Dotwire-Event` and `X-Dotwire-Timestamp` headers). The handlers
+open it with `webhookSecret`: base64 of at least 32 random bytes (`openssl rand -base64 32`), the
+same value as dotwire's `Dotwire:Webhooks:Secret`. An invalid or short secret throws in the
+constructor, and the handlers throw when none is set. They reject a timestamp more than
+`webhookToleranceSeconds` (default 300) off and bodies over `maxWebhookBodyBytes` (default 1 MiB,
+`413`); a stale timestamp or an envelope that doesn't open gets a bare `401` with body `{}`. The
+presend handler runs your `presend` hook and seals the verdict for that request, so its reply is
+binary. Webhook URLs must be `https` outside Development, and with hub sends on, presend runs on
+gateway nodes, so they need outbound access to your webhook URL. A postsend or erasure request can
+be replayed within the timestamp window, so dedupe on `(roomId, seq)`.
+
+With a framework that gives you a Fetch `Request` (Next.js route handlers, Hono, Bun, Deno), return
+the handler's `Response` as is:
+
+```ts
+export async function POST(req: Request) {
+  return host.handlePresendWebhook(req);
+}
+```
+
+With Express, read the raw body and write all three parts of the result:
+
+```ts
+app.post('/webhooks/presend', express.raw({ type: '*/*' }), async (req, res) => {
+  const r = await host.handlePresendWebhookBody(req.body, { timestamp: req.get('x-dotwire-timestamp') });
+  res.status(r.status).type(r.contentType).send(Buffer.from(r.body));
+});
+```
+
+`handlePostSendWebhookBody` and `handleErasureWebhookBody` work the same way.
+`allowUnsignedWebhooks`, `allowLegacyWebhookSignatures` and the HMAC signature headers were removed
+in 0.7.0. To receive webhooks without this SDK, implement the envelope from ARCHITECTURE.md,
+"Webhooks"; `src/envelope.ts` is a short reference implementation.
+
 ## API Reference
 
 ### `DotwireHostClient`
 
 | Method | Return Type | Description |
 | :--- | :--- | :--- |
-| `new DotwireHostClient(config)` | `DotwireHostClient` | Creates a new host client instance with RSA signing key and base URL. |
-| `mintToken(userId, options?)` | `Promise<string>` | Mints an RS256 JWT access token. |
+| `new DotwireHostClient(config)` | `DotwireHostClient` | Creates a new host client instance with an SLH-DSA signing key, `baseUrl` and optional `realtimeUrl`. |
+| `mintToken(userId, options?)` | `Promise<string>` | Mints an SLH-DSA-signed JWT. Signs on every call: cache the result. |
 | `room(roomId)` | `DotwireHostRoom` | Returns a scoped room handle. |
 | `setUserRole(userId, role)` | `Promise<UserRoleResponse>` | Sets or updates a user's role (`member`, `auditor`, `admin`). |
 | `getUserRole(userId)` | `Promise<UserRoleResponse \| null>` | Gets a user's current role. |
@@ -316,8 +394,8 @@ means the listed messages are gone.
 | `sendAsUser(roomId, userId, content, options?)` | `Promise<SendMessageResult>` | Sends as a room member; `options.idempotencyKey` becomes the `Idempotency-Key` header. |
 | `sendSystemMessage(roomId, content, options?)` | `Promise<SendMessageResult>` | Sends a host announcement to a room. |
 | `getMessages(roomId, options)` | `Promise<RoomHistoryResponse>` | Queries history as `options.asUserId`. |
-| `handlePresendWebhook(request)` / `handlePostSendWebhook(request)` | `Promise<Response>` | Verifies and handles dotwire's webhook call-outs. Requires `webhookSecret` (or `allowUnsignedWebhooks: true`). |
-| `handlePresendWebhookBody(body, signature, rawBody, { timestamp, signatureV2 })` | `Promise<WebhookResult>` | Express-style variant; pass the raw body and the `X-Dotwire-Timestamp` / `X-Dotwire-Signature-V2` headers. |
+| `handlePresendWebhook(request)` / `handlePostSendWebhook(request)` | `Promise<Response>` | Opens and handles dotwire's sealed webhook call-outs; the presend reply is sealed. Requires `webhookSecret`. |
+| `handlePresendWebhookBody(body, { timestamp })` / `handlePostSendWebhookBody(body, { timestamp })` | `Promise<WebhookResult>` | Express-style variant: `body` is the raw `Uint8Array`, `timestamp` the `X-Dotwire-Timestamp` header. Returns `{ status, contentType, body }`; write all three. |
 | `getComplianceSettings()` | `Promise<ComplianceSettings>` | Reads `allowChanges`, `minimumKeepDays`, `erasureMode`, `activeHolds`, `retentionPaused`, `accessLogEnabled` and `accessLogRetentionDays`. |
 | `getAccessLog({ from, to?, roomId?, userId?, limit?, cursor? })` | `Promise<AccessLogPage>` | Pages the access log as the auditor. `from`/`to` accept a `Date` or ISO string; `roomId` must be a UUID. Throws `Unavailable` (503) when the read cannot be recorded in the audit log. |
 | `placeRoomLegalHold(roomId, matterRef)` / `placeUserLegalHold(userId, matterRef)` | `Promise<LegalHold>` | Places a hold. `matterRef` is stored in plaintext: pass an opaque reference. |
@@ -326,24 +404,21 @@ means the listed messages are gone.
 | `emergencyDeleteMessage(roomId, seq, reason)` | `Promise<RedactMessageResponse>` | Deletes a message, bypassing holds, minimum keep and write-once. `reason` is `'illegal_content'` or `'court_order'`. |
 | `eraseUser(userId, { mode? })` | `Promise<ErasureStatus>` | Starts an account erasure: `'anonymize'` (default) or `'delete'`. Answers `202`. |
 | `getErasure(erasureId)` / `listUserErasures(userId)` | `Promise<ErasureStatus>` / `Promise<ErasureStatus[]>` | Live status: `in_progress`, `waiting` (with `blockedBy`) or `completed`. |
-| `handleErasureWebhook(request)` / `handleErasureWebhookBody(body, signature, rawBody, { timestamp, signatureV2 })` | `Promise<Response>` / `Promise<WebhookResult>` | Verifies and handles dotwire's erasure notices, then calls `onErasure`. Requires `webhookSecret` (or `allowUnsignedWebhooks: true`). |
+| `handleErasureWebhook(request)` / `handleErasureWebhookBody(body, { timestamp })` | `Promise<Response>` / `Promise<WebhookResult>` | Opens and handles dotwire's sealed erasure notices, then calls `onErasure`. Requires `webhookSecret`. |
 | `exportRoomHistory(roomId, asUserId, sink)` | `Promise<number>` | Writes the room's history as NDJSON, one message per call to `sink`, and returns the count. |
 | `archiveAuditLog(sink, { afterId?, previousHash? })` | `Promise<{ count, lastId, lastHash }>` | Writes the audit log as NDJSON, recomputes each hash and throws on a break. Also writes checkpoints. Pass `previousHash` when `afterId` is above zero. |
 
-When the server runs with `Dotwire:HubSend:Enabled=true`, `POST /rooms/{roomId}/messages`
+When the server runs with `Dotwire:HubSend:Enabled=true` (the default), `POST /rooms/{roomId}/messages`
 shares one per-user send bucket with the hub `Send` method. The bucket is checked before the
 role and membership checks (a malformed body still gets `400` first), and an exhausted bucket
 returns `429` with `Retry-After`, surfaced as `DotwireApiError { kind: 'RateLimited', retryAfterMs }`.
 Other errors keep their mapping: `403` `Forbidden`, `422` `PresendRejected`, `503` `Unavailable`.
 `sendAsUser` never retries a `429` itself, and `Idempotency-Key` semantics are unchanged. This
 SDK has no hub transport: hub sending is member-facing and lives in `@dotwire/client`
-(`hubSend: true`), as with `Typing`.
+(`hubSend`, on by default), as with `Typing`.
 
 Room ids must be UUIDs; anything else throws a `TypeError` before a request is built, and
-`handleClientSend*` answers `400`. Webhook handlers verify `X-Dotwire-Signature-V2` over
-`"<timestamp>.<raw body>"`, reject calls older than `webhookToleranceSeconds` (default 300) and
-bodies over `maxWebhookBodyBytes` (default 1 MiB, `413`). The legacy body-only
-`X-Dotwire-Signature` is accepted only with `allowLegacyWebhookSignatures: true`.
+`handleClientSend*` answers `400`. Webhook handlers are described under "Webhooks" above.
 
 ### `DotwireHostRoom`
 

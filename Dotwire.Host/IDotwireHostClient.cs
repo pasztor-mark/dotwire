@@ -1,7 +1,7 @@
 namespace Dotwire.Host;
 
 /// <summary>
-/// Host-side SDK surface: mints RS256 tokens with the host's private key and talks to dotwire
+/// Host-side SDK surface: mints SLH-DSA tokens with the host's private key and talks to dotwire
 /// over HTTP. Every message reaches dotwire *through the host backend*, which is what makes
 /// the moderation hooks (<see cref="Presend"/>/<see cref="PostSend"/>) both cheap and complete.
 /// </summary>

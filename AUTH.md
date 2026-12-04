@@ -3,10 +3,11 @@
 ## Model
 
 dotwire issues nothing and stores no credentials. It has no signup flow, no password table,
-no session store — no user system of its own at all. The HOST application holds an RS256
-private key and mints JWTs; dotwire holds only public keys (via JWKS or inline PEM) and
-verifies signatures. dotwire never mints a token and never could — it is not in possession of
-anything that would let it.
+no session store — no user system of its own at all. The HOST application holds an SLH-DSA
+(FIPS 205) private key and mints JWTs; dotwire holds only public keys (inline PEM in its
+configuration) and verifies signatures. dotwire never mints a token and never could — it is not
+in possession of anything that would let it, and its signature provider throws if anything asks
+it to sign.
 
 Because dotwire has no users, `sub` is the host's user id, an opaque string dotwire never
 interprets. dotwire doesn't know or care what identity system produced
@@ -39,57 +40,113 @@ messages, so dotwire rejects it as a token `sub`, in admin path ids and as an in
 is technically breaking for a host whose user id is literally `dotwire:erased`: such an id must be
 renamed before upgrading to 0.6.0 (see UPGRADING.md).
 
-**Header:** `kid` (key id) is required in every token's header — it is how dotwire selects
-which public key to verify against, whether the key came from a JWKS endpoint or inline
-config.
+**Header:** `{"alg":<variant>,"kid":<kid>,"typ":"JWT"}`. `kid` (key id) is required in every
+token's header — it is how dotwire selects which configured public key to verify against.
 
-**Signing:** RS256 only. dotwire's JwtBearer configuration does not accept HS256 or any
-symmetric algorithm — see "Threat notes" for why that restriction is load-bearing rather than
-incidental. Keys must be at least 2048-bit RSA; inline keys must be public-key PEM (a private
-key in `Auth:Keys` fails startup), and JWKS keys below 2048 bits are ignored.
+**Signing:** SLH-DSA (FIPS 205, the stateless hash-based signature) only. Exactly two `alg`
+values are accepted:
+
+| `alg` | NIST level | Use |
+|---|---|---|
+| `SLH-DSA-SHA2-256s` | 5 | Default and recommended. |
+| `SLH-DSA-SHA2-128s` | 1 | For deployments behind an L7 edge such as Cloudflare (see "Token size" below). |
+
+No other parameter set is accepted (192s, the `f` variants, SHAKE), and neither is RS256, HS256,
+ML-DSA or any hybrid; there is no transition window. **The key decides the variant:** the SPKI PEM
+encodes it, and a token whose `alg` doesn't match the variant of the key its `kid` selects is
+rejected with `401`. There is no configuration flag for the variant. Different `kid`s may use
+different variants, which is how a deployment rotates between 256s and 128s. See "Threat notes"
+for why an asymmetric, hash-based signature is load-bearing rather than incidental.
+
+**Wire format** (what both host SDKs emit, and what a hand-written signer must produce): a
+compact JWS. The payload carries `iss`, `sub`, `aud`, `iat`, `nbf`, `exp`, `dw:role`, and `dw:name`
+/ `dw:actor` when present. The signature is pure SLH-DSA with an empty context over the ASCII
+string `base64url(header).base64url(payload)`, and every segment is base64url without padding.
+
+**Token size:** a 256s signature is 29,792 bytes, so a token is about 40 KB (39,918 characters
+measured); a 128s token is about 11 KB. Kestrel accepts request lines, total headers and HTTP/2
+header fields up to 64 KiB. Any proxy in front of dotwire must allow at least that, which in
+practice means TCP passthrough for 256s keys (ARCHITECTURE.md, "Deployment posture").
+
+**Cost:** measured signing takes 0.23–0.40 s of CPU for 256s and about 0.19 s for 128s;
+verification takes about 0.3–0.44 ms (256s) and 0.2 ms (128s). Verification stays cheap on
+dotwire; signing is the host's cost, so **hosts must cache tokens** and reuse each one until
+shortly before it expires. Both host SDKs cache their own admin, auditor and per-user actor
+tokens (refreshed a minute before expiry, at most 1024 cached actor tokens). Tokens a host
+mints for its browsers must be cached by the host as well; `@dotwire/client`'s token manager
+already caches on the browser side.
 
 **Transport:** send the token in the `Authorization: Bearer` header. The only exception is the
 browser WebSocket upgrade, which cannot carry headers: `?access_token=` is accepted only on
 `GET /hub/rooms` and `GET /rooms/{uuid}/events`, and only when no `Authorization` header is
-present. Tokens in URLs end up in proxy logs, so keep their TTL short and run every hop over
-TLS.
+present. A token crosses the wire once per connection, not once per message, because members
+send over the open hub connection by default. Tokens in URLs end up in proxy logs, so keep
+their TTL short; dotwire's own OpenTelemetry traces never record `access_token` (README,
+"Tracing").
 
 ## Key exchange & rotation
 
-dotwire's config accepts **either** of two sources for the host's public key material (or
-both). Verification itself is ASP.NET's `JwtBearer` handler; dotwire's only custom piece is a
-small key ring (`SigningKeyRing`) that hands the handler the public key matching each token's
-`kid`, from either source:
+Verification keys are **inline only**: `Auth:Keys:{kid}` is an SLH-DSA public key (SPKI PEM,
+`-----BEGIN PUBLIC KEY-----`) of variant `SLH-DSA-SHA2-256s` or `SLH-DSA-SHA2-128s`. At least
+one key is required, and keys are read at startup. Verification itself is ASP.NET's
+`JwtBearer` handler; dotwire's only custom pieces are a small key ring (`SigningKeyRing`) that
+hands the handler the public key matching each token's `kid`, and the SLH-DSA verification
+provider behind it.
 
-- **JWKS URL** — a standard JSON Web Key Set endpoint, polled and cached by dotwire, with the
-  verification key selected per-token by its `kid` header. This is the recommended path for
-  any host that already runs an OIDC-style identity provider or key-serving endpoint. The URL
-  must be `https` (or a loopback host) unless `Auth:AllowInsecureJwksUrl=true`; responses are
-  capped at 256 KiB; a fetched set with no usable key never replaces the previous set; the set
-  is fetched once at startup and refreshed in the background, so an unknown `kid` fails closed
-  immediately instead of blocking the request on a fetch. An inline key always wins over a JWKS
-  key with the same `kid`.
-- **Inline PEM public keys** — one or more PEM-encoded public keys supplied directly in
-  dotwire's configuration, keyed by `kid`. This exists for airgapped or simple deployments
-  that don't want to stand up (or can't reach) a JWKS endpoint.
+**Why there is no JWKS URL any more.** dotwire would fetch a JWKS document over TLS, and a TLS
+certificate is an RSA or elliptic-curve signature. Under dotwire's threat model (COMPLIANCE.md,
+"Post-quantum posture") a forged certificate for the JWKS host is a realistic attack, and it would
+let an attacker inject their own verification key, which means minting any token for any user.
+Inline keys take that path away. `Auth:JwksUrl`, `Auth:JwksRefreshMinutes` and
+`Auth:AllowInsecureJwksUrl` are removed, and setting any of them stops startup with a message
+pointing to UPGRADING.md rather than being silently ignored.
 
-**Rotation, JWKS path:** publish the new key under a new `kid` at the JWKS endpoint, and keep
-the old key published until every token signed with it has expired. Because dotwire polls and
-caches the JWKS response, there's a propagation window equal to the poll interval — old and
-new keys should overlap by at least that margin, in addition to token TTL.
+**Startup refuses** (logged at `Critical` as `dotwire refused to start. Reason: ...` before the
+process exits):
+- a private key in `Auth:Keys`, an RSA or other non-SLH-DSA key, or another SLH-DSA parameter set;
+- any of the removed JWKS settings;
+- a platform without SLH-DSA. dotwire and `Dotwire.Host` need **Linux with OpenSSL 3.5 or later**
+  (the dotwire image is Ubuntu 26.04). .NET on macOS and Windows has no SLH-DSA, so run dotwire in
+  Docker, and on those machines run the host in Docker or use `@dotwire/host` (Node 24.8.0 or
+  later). The refusal reads "SLH-DSA requires Linux with OpenSSL 3.5 or later (e.g. dotwire
+  image)" and names macOS and Windows as unsupported.
 
-**Rotation, inline path:** update the config with the new PEM entry (old entries stay present
-under their `kid` until their tokens expire) and reload. There's no live polling here, so
-rotation timing is entirely in the host operator's hands.
+**Rotation:** every node must hold the same `Auth:Keys`.
+1. Add the new key under a new `kid` on every node and restart them (a rolling restart is fine).
+2. Switch the host signer to the new private key and `kid`.
+3. Once the longest token lifetime (`Auth:MaxTokenLifetimeMinutes`) has passed, remove the old
+   `kid` and restart again.
+
+Keys of different variants can sit side by side under different `kid`s, so the same steps move
+a deployment from 256s to 128s or back.
+
+**Generating keys for development.** With Node 24.8 or later (no OpenSSL 3.5 needed on the
+machine):
+
+```sh
+node -e "const {generateKeyPairSync}=require('node:crypto');const k=generateKeyPairSync('slh-dsa-sha2-256s',{publicKeyEncoding:{type:'spki',format:'pem'},privateKeyEncoding:{type:'pkcs8',format:'pem'}});require('fs').writeFileSync('dev-jwt.key',k.privateKey);require('fs').writeFileSync('dev-jwt.pub',k.publicKey)"
+```
+
+With OpenSSL 3.5 or later:
+
+```sh
+openssl genpkey -algorithm SLH-DSA-SHA2-256s -out dev-jwt.key
+openssl pkey -in dev-jwt.key -pubout -out dev-jwt.pub
+```
+
+Use `slh-dsa-sha2-128s` / `SLH-DSA-SHA2-128s` for a 128s key. `dev-jwt.pub` goes into
+`Auth:Keys:{kid}`; `dev-jwt.key` (PKCS#8) stays with the host and is its signer's private key.
+In production, generate the key on the host's own infrastructure and keep it in a secret store.
 
 ## Authorization pipeline
 
 Every authenticated request or connection goes through this pipeline, in this exact order.
 The order matters: each stage is only meaningful once the stage before it has passed.
 
-1. **Signature verification.** The token's `kid` selects a public key (from JWKS cache or
-   inline config); the signature is verified against it. Fails closed — an unrecognized `kid`
-   or bad signature is rejected before anything else is inspected.
+1. **Signature verification.** The token's `kid` selects a public key from `Auth:Keys`, the
+   token's `alg` must equal that key's SLH-DSA variant, and the signature is verified against it.
+   Fails closed — an unrecognized `kid`, a mismatched `alg` or a bad signature is rejected before
+   anything else is inspected.
 2. **Standard claims.** `exp`, `aud`, and `iss` are checked. An expired token, wrong audience,
    or wrong issuer is rejected here, before any dotwire-specific claim is consulted.
 3. **Role cross-check.** The token's `dw:role` claim is compared against the service-side
@@ -108,8 +165,14 @@ The order matters: each stage is only meaningful once the stage before it has pa
    not per message** — the result is cached on the connection and invalidated only by
    membership-change events, per ARCHITECTURE.md's "Concurrency and fanout disciplines." A
    per-message membership query would put the database on the fanout hot path; this contract
-   is what keeps it off. Hub sends (`Dotwire:HubSend:Enabled`) rely on that same connection-cached
-   subscription.
+   is what keeps it off. **Sends are the exception, and they are checked per send.** A hub send
+   (`Dotwire:HubSend:Enabled`, on by default) runs the same role and membership check as a REST
+   send (`RoomAccessCheck`, shared by `RoomAccessFilter` and `RoomHub.Send`), on top of requiring
+   a live subscription. A demoted or removed user's next send is refused with `Forbidden`, without
+   waiting for the membership sweep. On gateways this is one read-pool query per hub send; on
+   `All` and `Api` nodes it uses the opt-in REST decision cache when `Dotwire:AuthCacheSeconds`
+   is above `0`, with the same window as REST. Subscribe, typing and fanout are unchanged: there
+   is no per-message query on the receive path.
 
 **Audit access is not room access.** The `auditor` role grants read access to the audit log
 and nothing else — it does not, by itself, grant membership in any room. `admin` manages the
@@ -225,69 +288,58 @@ database access to grant or revoke a role.
 **host-side example — this code does NOT run in dotwire.** It illustrates what a host
 backend's token-minting endpoint looks like; dotwire only ever consumes the result.
 
-C# (`System.IdentityModel.Tokens.Jwt`):
+Both host SDKs ship the signer, so a host normally never builds a JWS by hand. The key is the
+PKCS#8 SLH-DSA private key generated under "Key exchange & rotation"; its variant sets the
+token's `alg`.
+
+C# (`Dotwire.Host`, .NET 10 on Linux with OpenSSL 3.5+):
 
 ```csharp
 // Runs in the HOST application, not in dotwire.
-using System.IdentityModel.Tokens.Jwt;
-using System.Security.Claims;
-using System.Security.Cryptography;
-using Microsoft.IdentityModel.Tokens;
+using Dotwire.Host;
 
-// privateKeyPem: the host's RS256 private key, loaded from secret storage.
-var rsa = RSA.Create();
-rsa.ImportFromPem(privateKeyPem);
-
-var signingKey = new RsaSecurityKey(rsa) { KeyId = "2026-08-key-1" }; // must match the kid
-                                                                       // published via JWKS
-                                                                       // or inline config
-var credentials = new SigningCredentials(signingKey, SecurityAlgorithms.RsaSha256);
-
-var now = DateTime.UtcNow;
-var claims = new[]
+var options = new DotwireHostOptions
 {
-    new Claim(JwtRegisteredClaimNames.Iss, "my-host-app"),
-    new Claim(JwtRegisteredClaimNames.Sub, hostUserId),        // opaque to dotwire
-    new Claim(JwtRegisteredClaimNames.Aud, "dotwire"),
-    new Claim("dw:role", "member"),                            // member | auditor | admin
-    new Claim("dw:name", displayName),                         // optional
+    BaseUrl = new Uri("https://api.chat.example.com"),
+    Issuer = "my-host-app",
+    KeyId = "2026-12-key-1",                                    // must match a kid in Auth:Keys
+    PrivateKeyPem = File.ReadAllText("/run/secrets/dotwire-signing.key"), // PKCS#8 SLH-DSA
 };
+using var signer = new DotwireTokenSigner(options);             // signer.Algorithm is the variant
 
-var token = new JwtSecurityToken(
-    claims: claims,
-    notBefore: now,
-    expires: now.AddMinutes(15),                                // short TTL — see Threat notes
-    signingCredentials: credentials);
-
-token.Header["kid"] = signingKey.KeyId;
-
-var jwt = new JwtSecurityTokenHandler().WriteToken(token);
+string token = signer.MintToken(
+    hostUserId,                                                 // opaque to dotwire
+    role: "member",                                             // member | auditor | admin
+    displayName: displayName,                                   // optional
+    ttl: TimeSpan.FromMinutes(15));                             // short TTL — see Threat notes
 ```
 
-Node.js (`jsonwebtoken`) — for hosts that aren't .NET:
+Node.js (`@dotwire/host`, Node 24.8.0 or later):
 
-```javascript
+```typescript
 // Runs in the HOST application, not in dotwire.
-const jwt = require("jsonwebtoken");
+import { readFileSync } from "node:fs";
+import { DotwireTokenSigner } from "@dotwire/host";
 
-const privateKey = process.env.DOTWIRE_SIGNING_PRIVATE_KEY; // RS256 PEM, from secret storage
+const signer = new DotwireTokenSigner({
+  baseUrl: "https://api.chat.example.com",
+  issuer: "my-host-app",
+  keyId: "2026-12-key-1",                                       // must match a kid in Auth:Keys
+  privateKeyPem: readFileSync("/run/secrets/dotwire-signing.key", "utf8"), // PKCS#8 SLH-DSA
+});
 
-const token = jwt.sign(
-  {
-    "dw:role": "member",       // member | auditor | admin
-    "dw:name": displayName,    // optional
-  },
-  privateKey,
-  {
-    algorithm: "RS256",
-    issuer: "my-host-app",
-    subject: hostUserId,       // opaque to dotwire
-    audience: "dotwire",
-    expiresIn: "15m",          // short TTL — see Threat notes
-    keyid: "2026-08-key-1",    // must match the kid published via JWKS or inline config
-  }
-);
+const token = await signer.mintToken(hostUserId, {             // opaque to dotwire
+  role: "member",                                               // member | auditor | admin
+  displayName,                                                  // optional
+  ttl: "15m",                                                   // whole number + s, m, h or d
+});
 ```
+
+Signing takes a few hundred milliseconds of CPU (Node runs it on the thread pool), so cache each
+user's token and hand out the cached one until it is about a minute from expiry instead of minting
+per request. A host on another language implements the wire format under "Token contract"
+directly; any library that can produce a pure SLH-DSA signature (FIPS 205, empty context) over the
+signing input works.
 
 ## Threat notes
 
@@ -318,13 +370,37 @@ const token = jwt.sign(
   against role drift, but a token that hasn't expired yet is still a valid credential for
   whatever it was scoped to at mint time. Short TTLs (guidance: 5–60 minutes) keep that window
   small; hosts needing tighter control should mint short-lived tokens and refresh them, not
-  rely on long-lived ones.
-- **Why RS256, not HS256.** RS256 is asymmetric: the host holds the private key and dotwire
-  holds only the public key, so dotwire is structurally incapable of minting a valid token —
-  it can only verify. HS256 is symmetric, so verifying a token would require dotwire to hold
-  the same secret used to sign it, meaning any compromise of dotwire's config (or any bug that
-  leaked the secret) would let an attacker mint arbitrary tokens. RS256 keeps dotwire
-  permanently non-mint-capable by construction, not by policy.
+  rely on long-lived ones. Because a forged TLS certificate could let an attacker on the network
+  path copy a bearer token in transit (COMPLIANCE.md, "Post-quantum posture"), production
+  deployments should set `Auth:MaxTokenLifetimeMinutes` to 15 or less; dotwire closes hub
+  connections when their token expires.
+- **Why an asymmetric, hash-based signature.**
+  - *Asymmetric, so dotwire can't mint.* The host holds the private key and dotwire holds only
+    public keys, so dotwire is structurally incapable of minting a valid token: it can only
+    verify. A symmetric scheme such as HS256 would require dotwire to hold the signing secret,
+    so any compromise of dotwire's config (or any bug that leaked the secret) would let an
+    attacker mint arbitrary tokens. Asymmetric signing keeps dotwire permanently
+    non-mint-capable by construction, not by policy.
+  - *Not RSA or elliptic curves.* dotwire's threat model assumes RSA is broken and treats
+    elliptic curves the same way (COMPLIANCE.md, "Post-quantum posture"). A forged token is
+    full read, write and delete access as any user, including `admin`.
+  - *Not ML-DSA or a hybrid.* Lattice schemes are treated as unproven, and a hybrid would still
+    rest partly on a curve or a lattice. SLH-DSA rests only on SHA-2, which the audit chain and
+    the at-rest encryption already trust.
+  - *Why 256s by default.* SHA2-256s is NIST level 5, the same strength as the AES-256 keys
+    that protect content at rest. 128s (level 1) exists for deployments that must fit tokens
+    under an L7 edge's URL limit.
+- **The `alg` is bound to the key.** A token's `alg` must equal the variant of the key its `kid`
+  selects, so a key is never checked against a parameter set it wasn't generated for, and there
+  is no algorithm a token can name to change how dotwire verifies it.
+- **Transport consequences of 40 KB tokens.** A 256s token is about 40 KB, and browsers can only
+  carry it in the WebSocket URL (`?access_token=`). That exceeds the URL limits of L7 edges
+  (Cloudflare's is 16 KB; AWS ALB and nginx `http` mode are also too small), so with 256s keys
+  every proxy in front of dotwire must be TCP passthrough. Current desktop browsers have no
+  practical WebSocket URL limit, and `@dotwire/client` on Node has been tested with 256s tokens
+  directly and through HAProxy; **desktop and mobile browsers have not been tested yet**. If a
+  browser or proxy in your path rejects the URL, use 128s keys (about 11 KB), which fit an edge
+  whose URL limit is at least 16 KB, at the cost of that edge seeing plaintext.
 
 ## The two key systems (do not confuse them)
 
@@ -334,11 +410,11 @@ second in full.
 
 | | Host JWT signing keys | dotwire encryption keys |
 |---|---|---|
-| Algorithm | RS256 (asymmetric) | AES-256-GCM (symmetric) |
-| Who holds the secret | The HOST app (private key) | dotwire (service key) |
-| dotwire holds | Public key only (JWKS or inline PEM) | The key itself |
+| Algorithm | SLH-DSA-SHA2-256s or -128s (asymmetric, hash-based) | AES-256-GCM (symmetric) |
+| Who holds the secret | The HOST app (PKCS#8 private key) | dotwire (service key) |
+| dotwire holds | Public key only (inline SPKI PEM in `Auth:Keys`) | The key itself |
 | Purpose | Prove who a user is | Encrypt content at rest |
-| Rotation | New `kid` via JWKS or config | New key id; old keys retained to decrypt old messages |
+| Rotation | New `kid` in `Auth:Keys` on every node | New key id; old keys retained to decrypt old messages |
 
 One sentence to keep them apart for good: JWT keys authenticate people; encryption keys
 protect disks. Losing the first means impersonation — someone else can mint tokens claiming to

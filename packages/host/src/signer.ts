@@ -40,7 +40,7 @@ export class DotwireTokenSigner {
       key = createPrivateKey(config.privateKeyPem);
     } catch {
       throw new TypeError(
-        "privateKeyPem is not a PKCS#8 private key; RSA keys are no longer supported (UPGRADING.md, v0.6.1)",
+        "privateKeyPem is not a PKCS#8 private key; RSA keys are no longer supported (UPGRADING.md, v0.7.0)",
       );
     }
     const algorithm = VARIANTS[key.asymmetricKeyType ?? ""];

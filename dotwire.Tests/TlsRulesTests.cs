@@ -84,6 +84,6 @@ public class TlsRulesTests
     {
         var ex = Assert.Throws<InvalidOperationException>(() =>
             TlsRules.ValidateEndpoints(Config(("urls", "https://+:8443"))));
-        Assert.Contains("Kestrel:Certificates:Default:Path", ex.Message);
+        Assert.Contains("Kestrel:Endpoints:Https:Certificate:Path", ex.Message);
     }
 }

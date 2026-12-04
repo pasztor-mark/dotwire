@@ -38,7 +38,7 @@ public sealed class SigningKeyRing
         {
             if (!string.IsNullOrEmpty(auth[name]))
                 throw new InvalidOperationException(
-                    $"Auth:{name} was removed in v0.6.1: verification keys are inline only. See UPGRADING.md."
+                    $"Auth:{name} was removed in v0.7.0: verification keys are inline only. See UPGRADING.md."
                 );
         }
     }

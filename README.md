@@ -3,7 +3,7 @@
 
 
 [![.NET 10](https://img.shields.io/badge/.NET-10.0%20Native%20AOT-512BD4?style=flat&logo=dotnet)](https://dotnet.microsoft.com/)
-[![TimescaleDB](https://img.shields.io/badge/TimescaleDB-PostgreSQL%2017-336791?style=flat&logo=postgresql)](https://www.timescale.com/)
+[![TimescaleDB](https://img.shields.io/badge/TimescaleDB-PostgreSQL%2018-336791?style=flat&logo=postgresql)](https://www.timescale.com/)
 [![NATS JetStream](https://img.shields.io/badge/NATS-JetStream%202.15-27AAE1?style=flat&logo=natsdotio)](https://nats.io/)
 [![Encryption](https://img.shields.io/badge/At--Rest-AES--256--GCM-blueviolet?style=flat)]()
 [![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
@@ -73,7 +73,8 @@ The whole stack (dotwire, Postgres + TimescaleDB, NATS JetStream, Next.js, Caddy
 * **Tamper-Evident Audit Chain:** Append-only compliance log hash-chained with SHA-256, anchored by periodic checkpoints, verifiable via `GET /audit/verify`, and protected with database-level revoked grants and guard triggers.
 * **Compliance Surface:** Redaction, emergency deletion, legal holds, account erasure with optional erasure notices, DSAR export, an opt-in access log of member live windows and history reads, and configurable retention (Postgres chunk drops + JetStream `MaxAge`) via the admin API and both host SDKs. Settings are in [Compliance settings](#compliance-settings).
 * **Envelope Encryption at Rest:** Payloads are encrypted with AES-256-GCM (`nonce(12) ‖ ciphertext ‖ tag(16)`) at the gateway before publishing to JetStream or writing to disk. Key IDs travel alongside envelopes for zero-downtime key rotation.
-* **Stateless Host-Owned Identity:** Authenticates via host-signed RS256 JWTs with authoritative database role cross-checks. dotwire owns zero user tables.
+* **Stateless Host-Owned Identity:** Authenticates via host-signed SLH-DSA (FIPS 205, hash-based) JWTs with authoritative database role cross-checks. dotwire owns zero user tables and can't mint a token.
+* **Post-Quantum Transport:** dotwire terminates TLS itself and allows only TLS 1.3 with the hybrid `X25519MLKEM768` key exchange, to clients, Postgres, NATS and webhooks; webhook bodies are AES-256-GCM sealed. See [TLS and post-quantum](#tls-and-post-quantum).
 * **Native AOT:** Compiled ahead-of-time with .NET 10 Native AOT into a standalone binary.
 * **Decoupled Persistence Pipeline:** Client send acknowledgements (`202 Accepted`) confirm NATS JetStream persistence, independently of background TimescaleDB batch ingestion.
 * **Shard-Key Discipline:** Hot-path queries include `room_id`; TimescaleDB hypertables support time-based retention through chunk drops.
@@ -87,7 +88,7 @@ The whole stack (dotwire, Postgres + TimescaleDB, NATS JetStream, Next.js, Caddy
 
 ![Architecture: how it does it](docs/banners/architecture.png)
 
-![Write path: the host signs JWTs and posts to /rooms/{roomId}/messages. The dotwire gateway node (.NET 10 Native AOT) runs JwtBearer RS256 validation, a RoomAccessFilter role and membership check in one query, MessageCipher AES-256-GCM encryption, a JetStream publish to subject room.{roomId}, then returns HTTP 202 with (seq, time). JetStream (file-backed) feeds a Postgres writer that batch-inserts up to 500 messages per second into the TimescaleDB messages hypertable.](docs/banners/architecture-diagram.png)
+![Write path: the host signs JWTs and posts to /rooms/{roomId}/messages. The dotwire gateway node (.NET 10 Native AOT) runs JwtBearer SLH-DSA validation, a RoomAccessFilter role and membership check in one query, MessageCipher AES-256-GCM encryption, a JetStream publish to subject room.{roomId}, then returns HTTP 202 with (seq, time). JetStream (file-backed) feeds a Postgres writer that batch-inserts up to 500 messages per second into the TimescaleDB messages hypertable.](docs/banners/architecture-diagram.png)
 
 ---
 
@@ -99,7 +100,7 @@ The quickstart runs the full stack with Docker Compose.
 
 ### 1. Prerequisites
 * [Docker](https://docs.docker.com/get-docker/) & Docker Compose
-* OpenSSL (for generating test keys)
+* OpenSSL (for the encryption key), and Node 24.8+ or OpenSSL 3.5+ for the SLH-DSA signing key
 
 ### 2. Configure Environment
 ```bash
@@ -113,9 +114,11 @@ cp .env.example .env
 # Generate a 32-byte AES-256-GCM symmetric encryption key
 echo "Dotwire__Encryption__Keys__k1=$(openssl rand -base64 32)" >> .env
 
-# Generate dev RSA private/public keypair for RS256 token minting
-openssl genpkey -algorithm RSA -out dev-jwt.key -pkeyopt rsa_keygen_bits:2048
-openssl rsa -pubout -in dev-jwt.key -out dev-jwt.pub
+# Generate a dev SLH-DSA-SHA2-256s keypair for token minting (Node 24.8+)
+node -e "const {generateKeyPairSync}=require('node:crypto');const k=generateKeyPairSync('slh-dsa-sha2-256s',{publicKeyEncoding:{type:'spki',format:'pem'},privateKeyEncoding:{type:'pkcs8',format:'pem'}});require('fs').writeFileSync('dev-jwt.key',k.privateKey);require('fs').writeFileSync('dev-jwt.pub',k.publicKey)"
+# or, with OpenSSL 3.5+:
+#   openssl genpkey -algorithm SLH-DSA-SHA2-256s -out dev-jwt.key
+#   openssl pkey -in dev-jwt.key -pubout -out dev-jwt.pub
 
 # Set test passwords in .env
 echo "POSTGRES_PASSWORD=dotwire_dev_password" >> .env
@@ -130,9 +133,9 @@ echo "Auth__Keys__dev=\"$(awk '{printf "%s\\n",$0}' dev-jwt.pub)\"" >> .env
 docker compose up -d --build
 ```
 
-Omit `--build` to run the published image, `ghcr.io/pasztor-mark/dotwire:<version>` (`linux/amd64` and `linux/arm64`; set `DOTWIRE_VERSION`, default `0.6.0`).
+Omit `--build` to run the published image, `ghcr.io/pasztor-mark/dotwire:<version>` (`linux/amd64` and `linux/arm64`; set `DOTWIRE_VERSION`, default `0.7.0`).
 
-The compose stacks publish plain HTTP on `127.0.0.1` only. Before exposing dotwire, put TLS in front of it, set `Cors:AllowedOrigins` and `AllowedHosts` to your real origins and host names, keep `ConnectionStrings:PostgresMigrator` on the migrating node only, and for `compose.multinode.yaml` set `NATS_USER`, `NATS_PASSWORD`, `POSTGRES_REPLICATION_PASSWORD` and `HAPROXY_STATS_PASSWORD` in `.env`. Connection strings in compose `environment:` are visible through `docker inspect`; in production supply them from your secret store instead. Point the host SDKs at an `https` `baseUrl` outside localhost. See ARCHITECTURE.md, "Deployment posture".
+The compose stacks run in `Development` and publish plain HTTP on `127.0.0.1` only. Production runs dotwire's own TLS (see [TLS and post-quantum](#tls-and-post-quantum)); `compose.tls.yaml` is the reference overlay. Before exposing dotwire, set `Cors:AllowedOrigins` and `AllowedHosts` to your real origins and host names, keep `ConnectionStrings:PostgresMigrator` on the migrating node only, and for `compose.multinode.yaml` set `NATS_USER`, `NATS_PASSWORD`, `POSTGRES_REPLICATION_PASSWORD` and `HAPROXY_STATS_PASSWORD` in `.env` (the dev cluster serves the API on `:8080` and the gateways on `:8081`, so clients set `realtimeUrl: http://localhost:8081`). Connection strings in compose `environment:` are visible through `docker inspect`; in production supply them from your secret store instead. Point the host SDKs at an `https` `baseUrl` outside localhost. See ARCHITECTURE.md, "Deployment posture". Existing pre-0.7.0 dev volumes hold PostgreSQL 17 data; see UPGRADING.md, v0.7.0.
 
 ### 4. Verify Health
 ```bash
@@ -149,7 +152,7 @@ docker compose exec postgres psql -U dotwire -d dotwire -c "
 ```
 
 ### 6. Send Your First Message
-Follow the [`@dotwire/host`](packages/host/README.md) and [`@dotwire/client`](packages/client/README.md) quickstarts to mint a token and connect. For this stack, use `dev-jwt.key` as the private key, with key ID `dev`, issuer `dev-host`, and audience `dotwire`.
+Follow the [`@dotwire/host`](packages/host/README.md) and [`@dotwire/client`](packages/client/README.md) quickstarts to mint a token and connect. For this stack, use `dev-jwt.key` as the private key, with key ID `dev`, issuer `dev-host`, and audience `dotwire`. Signing a token takes a few hundred milliseconds of CPU, so the host caches tokens rather than minting one per request.
 
 ---
 
@@ -174,9 +177,9 @@ Coding agents integrating chat into a host app can start with the [SDK guide](do
 | Package | Environment | Purpose | Documentation |
 |---|---|---|---|
 | [`@dotwire/client`](packages/client) | Browser / Web / React / Vue / Node.js | Real-time chat, scoped rooms, SignalR subscription with gap-fill, typing, presence, history | [Client README](packages/client/README.md) |
-| [`@dotwire/host`](packages/host) | Node.js / Next.js / Express Backend | RS256 JWT minting, zero-SQL room provisioning, role administration, system messages, webhooks, moderation, audit, retention, DSAR | [Host README](packages/host/README.md) |
+| [`@dotwire/host`](packages/host) | Node.js 24.8+ / Next.js / Express Backend | SLH-DSA JWT minting, zero-SQL room provisioning, role administration, system messages, webhooks, moderation, audit, retention, DSAR | [Host README](packages/host/README.md) |
 | [`@dotwire/react`](packages/react) | React 18+ | `DotwireProvider`, `useRoom`, `useTyping`, `usePresence`, `useConnectionState` hooks over `@dotwire/client` | [React README](packages/react/README.md) |
-| [`Dotwire.Host`](Dotwire.Host) | .NET 8/9/10 C# Backend | C# RS256 JWT minting, `Presend`/`PostSend` moderation hooks, batched async review, redaction, webhooks, audit, retention, DSAR | [.NET Host README](Dotwire.Host/README.md) |
+| [`Dotwire.Host`](Dotwire.Host) | .NET 10 C# Backend on Linux with OpenSSL 3.5+ | C# SLH-DSA JWT minting, `Presend`/`PostSend` moderation hooks, batched async review, redaction, webhooks, audit, retention, DSAR | [.NET Host README](Dotwire.Host/README.md) |
 
 Compliance methods, present in both host SDKs (the .NET names carry an `Async` suffix and use `ErasureMode` and `EmergencyDeletionReason` enums):
 
@@ -203,7 +206,7 @@ The architecture is governed by normative contracts:
 4. **[COMPLIANCE.md](COMPLIANCE.md)** — Compliance controls inventory, encryption, redaction, and audit logging.
 5. **[AGENTS.md](AGENTS.md)** — Hard architectural conventions for AI pair programmers and human contributors.
 
-Upgrading? See **[UPGRADING.md](UPGRADING.md)** (0.5 to 0.6 has one technically breaking edge, the reserved id `dotwire:erased`; 0.3 to 0.4 has no breaking changes; 0.2 to 0.3 does). Compliance presets and a privacy-notice template are in [docs/compliance-presets.md](docs/compliance-presets.md) and [docs/privacy-notice-template.md](docs/privacy-notice-template.md).
+Upgrading? See **[UPGRADING.md](UPGRADING.md)** (0.6.0 to 0.7.0 is a breaking security release with a full cutover; 0.5 to 0.6 has one technically breaking edge, the reserved id `dotwire:erased`; 0.3 to 0.4 has no breaking changes; 0.2 to 0.3 does). Compliance presets and a privacy-notice template are in [docs/compliance-presets.md](docs/compliance-presets.md) and [docs/privacy-notice-template.md](docs/privacy-notice-template.md).
 
 ---
 
@@ -217,6 +220,27 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the conventions to follow, how to
 
 ---
 
+## TLS and post-quantum
+
+dotwire assumes RSA is broken and treats elliptic curves the same way, treats lattice schemes as unproven, and trusts only SHA-2 and AES ([COMPLIANCE.md, "Post-quantum posture"](COMPLIANCE.md#post-quantum-posture)).
+
+* **Tokens** are SLH-DSA signatures (`SLH-DSA-SHA2-256s` by default, `-128s` for L7 edges), verified against inline public keys only. A 256s token is about 40 KB, so hosts cache tokens and members send over the hub. See [AUTH.md](AUTH.md).
+* **TLS** is terminated by dotwire itself, TLS 1.3 with `X25519MLKEM768` only, on every connection it accepts or makes. Configure the certificate on the Kestrel endpoint (`Kestrel__Endpoints__Https__Certificate__Path` / `__KeyPath`, ECDSA P-384 recommended) so a renewed certificate reloads without a restart.
+* **Production guard:** outside `Development`, startup refuses without `SslMode=VerifyFull` Postgres, `tls://` NATS, `https` webhooks and an HTTPS endpoint, with plain HTTP only on loopback. **PostgreSQL 18+** with `ssl_groups = 'X25519MLKEM768'` is required; managed Postgres without it is unsupported.
+* **Proxies** must be TCP passthrough. Multinode routes by SNI hostname, and clients set `realtimeUrl` to the gateway hostname. See [ARCHITECTURE.md, "Deployment posture"](ARCHITECTURE.md).
+* **Platform:** dotwire and `Dotwire.Host` need Linux with OpenSSL 3.5+ (the image is Ubuntu 26.04); on macOS and Windows, run them in Docker. `@dotwire/host` needs Node 24.8+. macOS's system `curl` can't connect; use a curl built on OpenSSL 3.5+.
+* **Recommended hardening:** `Auth__MaxTokenLifetimeMinutes` of `15` or less, and dotwire's internal links (Postgres, NATS, node to node) inside WireGuard with a `PresharedKey`, which keeps them safe even if certificates are forged or both X25519 and ML-KEM fall. WireGuard without a preshared key doesn't help here.
+* **Reference overlays** (optional tooling, local ECDSA P-384 CA from `tls/certs.sh`):
+
+  ```bash
+  docker compose -f compose.yaml -f compose.tls.yaml up -d --build                       # single node on https://localhost:8443
+  docker compose -f compose.multinode.yaml -f compose.multinode.tls.yaml up -d --build   # https://api.dotwire.localhost:8443 and https://rt.dotwire.localhost:8443
+  ```
+
+  The multinode overlay adds SNI routing (`haproxy.tls.cfg`), per-role node certificates, NATS route TLS and a replica connected with `verify-full`.
+
+Upgrading from 0.6.0 is a full cutover with downtime; follow [UPGRADING.md](UPGRADING.md), v0.7.0.
+
 ## Recommended settings by scenario
 
 Pick the row that matches your expected traffic; no benchmarking is needed. Defaults suit most deployments, so change only what your row says. Values marked *untested* are guidance, not benchmark results. Every key is listed in [`.env.example`](.env.example).
@@ -224,17 +248,17 @@ Pick the row that matches your expected traffic; no benchmarking is needed. Defa
 | Scenario | Set | Leave at default |
 |---|---|---|
 | **Local development, or most apps (up to about 100 concurrent REST clients, up to a few thousand messages/s)** | `Dotwire__Role=All`. Nothing else. The v0.4.1 benchmark reached ~7.5k msg/s with 0 messages lost before batching existed. | Auth batching and cache off, rate limits on. |
-| **Production, single node** | `Cors__AllowedOrigins__0`, the real `AllowedHosts`, TLS in front. A short `Auth__MaxTokenLifetimeMinutes` (e.g. `15`). `Dotwire__DisableDebugLogging=true`. | Auth batching and cache off. |
+| **Production, single node** | `Cors__AllowedOrigins__0`, the real `AllowedHosts`, and dotwire's own TLS: the Kestrel endpoint certificate, `SslMode=VerifyFull` to PostgreSQL 18+, `tls://` NATS (see [TLS and post-quantum](#tls-and-post-quantum)). `Auth__MaxTokenLifetimeMinutes` of `15` or less. `Dotwire__DisableDebugLogging=true`. | Auth batching and cache off. |
 | **About 100 to 1,000 concurrent REST clients** | `Dotwire__AuthBatching__Enabled=true`. The read pool in compose (`Maximum Pool Size=100`) is enough. | `MaxInFlight=2` and `MaxBatchSize=512`. Raise `MaxInFlight` to 8 to 16 only if the database is on another network (*untested*). |
 | **1,000+ concurrent REST clients** | Batching on, plus a larger `Maximum Pool Size` on `PostgresRead` (e.g. `200`, *untested*) with Postgres `max_connections` above all pools combined. | The cache, unless you accept delayed revocation (next row). |
 | **Read-heavy, can accept delayed revocation** | `Dotwire__AuthCacheSeconds` of `1` to `5`. A revoked user can keep REST access for up to that many seconds if a broadcast is lost. The node's NATS user must be allowed to subscribe to `room.*.ephemeral.revoked`. | Off unless you accept that window. |
 | **Load testing** | Raise `Dotwire__RateLimits__Send__PermitLimit` (and `TokensPerPeriod`) so the per-user limit is not what you measure. `Dotwire__DisableAllLogging=true` for peak numbers only. | Production runs keep rate limits on. |
-| **Beyond one node (sustained above ~7k messages/s, or ~100k+ connections)** | `Dotwire__Role=Gateway` on socket nodes, `Api` on REST/admin nodes. Gateways hold no migrator credentials. Point the read pool at the primary or a synchronous replica if demotions must apply at once. | Batching and cache stay per-node and off unless needed; the cache runs on `All` and `Api` nodes only. |
+| **Beyond one node (sustained above ~7k messages/s, or ~100k+ connections)** | `Dotwire__Role=Gateway` on socket nodes, `Api` on REST/admin nodes, each role on its own hostname behind a TCP-passthrough proxy that routes by SNI; clients set `realtimeUrl` to the gateway hostname. Gateways hold no migrator credentials, run one read-pool query per hub send, and need outbound access to the webhook URLs. Point the read pool at the primary or a synchronous replica if demotions must apply at once. | Batching and cache stay per-node and off unless needed; the cache runs on `All` and `Api` nodes only. |
 | **Compliance-strict** | `Dotwire__Retention__MessagesDays` (manage it here or through the admin API, not both). `Dotwire__Encryption__AllowLegacyEnvelopes=false` on new installs, or once no legacy rows remain. Archive `audit_checkpoints` off the database. | `RateLimits__Enabled=true`, auth cache off, encryption keys per [COMPLIANCE.md](COMPLIANCE.md). |
 | **Compliance: write-once or minimum keep** | `Dotwire__Compliance__AllowChanges=false` (redaction and erasure never change a message) and/or `Dotwire__Compliance__MinimumKeepDays` set to the period your counsel confirms. Placing a hold pauses retention, so set retention with holds in mind. | Erasure mode `anonymize` (the default) and the other keys in "Compliance settings" below. |
 | **Long-lived history, disk-bound** | `Dotwire__Compression__AfterDays=7`. Compresses chunks older than 7 days. It is opt-in and needs TimescaleDB 2.11 or later with the Timescale License (the `timescale/timescaledb` image). Apache-only builds, such as Azure Database for PostgreSQL, log a warning and stay uncompressed. Expect heavy I/O on the first policy run, which compresses the whole eligible backlog. `AfterDays * 24` must exceed `Nats:RoomsMaxAgeHours` (48 by default, so at least 3 days), or startup fails. Set `Dotwire__Retention__MessagesDays` too if history needs a bound. | Compression off (the default). Setting `0` only stops compressing new chunks; decompress old ones by hand. |
 | **Agents / harnesses** | `Dotwire__Sse__Enabled=true` (default). Raise `Dotwire__Sse__BufferSize` if consumers get disconnected as laggards. | `MaxReplayRows` and `ReplayPageSize`. |
-| **Moderation through webhooks** | `Dotwire__Webhooks__Secret`, `https` URLs, `Presend__FailPolicy=Closed` if unmoderated content is unacceptable, `Open` if availability matters more. Size `Presend__TimeoutMs` to your endpoint's p99. | `PostSend__QueueCapacity` and `MaxAttempts`. |
+| **Moderation through webhooks** | `Dotwire__Webhooks__Secret` (base64 of at least 32 random bytes: `openssl rand -base64 32`), `https` URLs, `Presend__FailPolicy=Closed` if unmoderated content is unacceptable, `Open` if availability matters more. Size `Presend__TimeoutMs` to your endpoint's p99. | `PostSend__QueueCapacity` and `MaxAttempts`. |
 
 ### Compliance settings
 
@@ -345,8 +369,8 @@ Each limit is emitted as its own gauge, so these are ratios. The thresholds are 
 
 Traces are off by default. `Dotwire__EnableTracing=true` turns them on, independently of `Dotwire__DisableMetrics`. Spans go to the same OTLP endpoint as metrics.
 
-* **Spans:** ASP.NET Core server requests (named by route template, e.g. `GET /rooms/{roomId}/participants`), SignalR hub invocations (`Dotwire.Realtime.RoomHub/Send`), outbound HTTP (webhooks, JWKS) and Npgsql commands. NATS spans are not exported: their names carry subjects, and enabling them would inject trace headers into stored JetStream messages.
-* **Scrubbing:** `TraceScrubber` runs before the exporter and keeps only these tags: `http.request.method`, `http.response.status_code`, `http.route`, `url.scheme`, `network.protocol.version`, `server.address`, `server.port`, `error.type`, `rpc.system`, `rpc.service`, `rpc.method`, `db.system.name`, `db.operation.name`, `db.response.status_code`. URL paths and queries, SQL text, client addresses, user agents and connection-string fragments are removed. Status descriptions and incoming `tracestate` are cleared.
+* **Spans:** ASP.NET Core server requests (named by route template, e.g. `GET /rooms/{roomId}/participants`), SignalR hub invocations (`Dotwire.Realtime.RoomHub/Send`), outbound HTTP (webhooks) and Npgsql commands. NATS spans are not exported: their names carry subjects, and enabling them would inject trace headers into stored JetStream messages.
+* **Scrubbing:** `TraceScrubber` runs before the exporter and keeps only these tags: `http.request.method`, `http.response.status_code`, `http.route`, `url.scheme`, `network.protocol.version`, `server.address`, `server.port`, `error.type`, `rpc.system`, `rpc.service`, `rpc.method`, `db.system.name`, `db.operation.name`, `db.response.status_code`. URL paths and queries (including `access_token`), SQL text, client addresses, user agents and connection-string fragments are removed. Status descriptions and incoming `tracestate` are cleared.
 * **Exception events:** span events cannot be stripped, and a failed query's exception message can contain parameter values. A span with any tagged event (in practice, a recorded exception) is not exported. The parent request span still carries `error.type` and the status code.
 * **Sampling:** the default is parent-based always-on, so an incoming `traceparent` decides. Set the standard `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` (e.g. `parentbased_traceidratio` and `0.1`) to sample less under load.
 

@@ -1,4 +1,5 @@
-import { decodeSecret, openRequest, saltOf, sealReply } from './envelope.js';import { DotwireTokenSigner } from './signer.js';
+import { decodeSecret, openRequest, saltOf, sealReply } from './envelope.js';
+import { DotwireTokenSigner } from './signer.js';
 import { DotwireHostRoom } from './room.js';
 import { DotwireApiError, mapErrorKind, PresendRejectedError, PostSendError } from './errors.js';
 import { parseSseStream, toRoomEvent } from './sse.js';
@@ -39,8 +40,7 @@ import type {
   UserRoleResponse,
   UserRoomsResponse,
   WebhookHeaders,
-  WebhookResult,
-  WebhookSignatureHeaders
+  WebhookResult
 } from './types.js';
 
 const DEFAULT_ADMIN_USER_ID = 'host-admin';
@@ -703,7 +703,7 @@ export class DotwireHostClient {
     }
   }
 
-  /** Verifies `X-Dotwire-Signature` (when `webhookSecret` is set), runs the local `presend` hook, and mirrors the server's presend webhook response shape. */
+  /** Opens the sealed request with `webhookSecret`, runs the local `presend` hook, and seals the presend verdict for this request. */
   async handlePresendWebhook(request: Request): Promise<Response> {
     return this.handleWebhookRequest(request, (body, headers) => this.handlePresendWebhookBody(body, headers));
   }

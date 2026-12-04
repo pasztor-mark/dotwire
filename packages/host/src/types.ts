@@ -9,7 +9,7 @@ export interface DotwireHostConfig {
   privateKeyPem: string;
   adminUserId?: string;
   auditorUserId?: string;
-  /** jose-style duration string (e.g. "15m"), passed straight through to `SignJWT#setExpirationTime`. */
+  /** Duration as a whole number plus s, m, h or d (e.g. "15m"). */
   defaultTokenTtl?: string;
   requestTimeoutMs?: number;
   /** b64 at least 32 random bytes, same value as Dotwire:Webhooks:Secret*/
@@ -33,7 +33,7 @@ export interface DotwireHostConfig {
 export interface MintTokenOptions {
   role?: DotwireRole;
   displayName?: string;
-  /** jose-style duration string, e.g. "15m". Defaults to `config.defaultTokenTtl`. */
+  /** Whole number plus s, m, h or d, e.g. "15m". Defaults to `config.defaultTokenTtl`. */
   ttl?: string;
   actor?: string;
 }
@@ -69,11 +69,6 @@ export interface PostSendContext {
   time: string;
   content: string;
   senderUserId: string;
-}
-
-export interface WebhookSignatureHeaders {
-  timestamp?: string | null;
-  signatureV2?: string | null;
 }
 
 export interface SendAsUserOptions {

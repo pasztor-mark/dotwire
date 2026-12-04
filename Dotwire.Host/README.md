@@ -4,9 +4,16 @@ For coding agents adding dotwire to an application, see the [SDK integration gui
 
 Full documentation: [https://dotwire.dev/docs](https://dotwire.dev/docs)
 
-Host-side SDK: mints RS256 tokens with the host's private key and talks to dotwire over
-HTTP. Every message reaches dotwire *through the host backend*, which is what makes the
-moderation hooks below both cheap and complete. Targets `net8.0`, `net9.0` and `net10.0`.
+Host-side SDK: mints SLH-DSA (FIPS 205) tokens with the host's private key and talks to dotwire
+over HTTP. Every message reaches dotwire *through the host backend*, which is what makes the
+moderation hooks below both cheap and complete.
+
+**Requirements:** targets `net10.0` only (`SlhDsa` exists only there; .NET 8 and 9 reached end of
+life on 2026-11-10) and needs **Linux with OpenSSL 3.5 or later**, for example the
+`mcr.microsoft.com/dotnet/*:10.0-resolute` (Ubuntu 26.04) images. .NET on Windows and macOS has no
+SLH-DSA, so `DotwireTokenSigner` throws `PlatformNotSupportedException` there: run the host in
+Docker, or use [`@dotwire/host`](../packages/host) on Node 24.8.0 or later. Upgrading from 0.6.0?
+See [UPGRADING.md](../UPGRADING.md), v0.7.0.
 
 ```bash
 dotnet add package Dotwire.Host
@@ -18,7 +25,7 @@ var options = new DotwireHostOptions
     BaseUrl = new Uri("http://localhost:8080"),
     Issuer = "my-host",
     KeyId = "host-key-1",
-    PrivateKeyPem = File.ReadAllText("host-jwt.key"),
+    PrivateKeyPem = File.ReadAllText("host-jwt.key"), // PKCS#8 SLH-DSA private key
 };
 var http = new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(2) })
 {
@@ -33,10 +40,34 @@ var participantIds = await client.GetRoomParticipantsAsync(roomId, "user-42");
 // The caller must be a room member. Resolve names and avatars in the host app.
 ```
 
+## Signing key
+
+`PrivateKeyPem` is a PKCS#8 SLH-DSA private key (`-----BEGIN PRIVATE KEY-----`) of variant
+`SLH-DSA-SHA2-256s` (recommended) or `SLH-DSA-SHA2-128s`. The key decides the token's `alg`, which
+`DotwireTokenSigner.Algorithm` exposes; any other key, including RSA, throws at construction. Its
+public half goes into dotwire's `Auth:Keys:{KeyId}`. Generate a pair with Node 24.8+ or OpenSSL
+3.5+:
+
+```sh
+openssl genpkey -algorithm SLH-DSA-SHA2-256s -out host-jwt.key
+openssl pkey -in host-jwt.key -pubout -out host-jwt.pub
+```
+
+AUTH.md, "Key exchange & rotation," has the Node one-liner and the rotation steps.
+
+**Cache tokens.** A 256s signature takes 0.23–0.40 s of CPU and the token is about 40 KB. The
+client caches its own admin, auditor and per-user tokens (see "Identity rules"), but
+`MintToken` mints a new one every call: cache the tokens you hand to browsers per user, and reuse
+each until about a minute before it expires.
+
+**Multinode:** set `RealtimeUrl` to the gateway hostname (for example
+`https://rt.chat.example.com`) when gateways and API nodes have separate hostnames. Only the SSE
+stream (`StreamEventsAsync`) uses it; every REST call stays on `BaseUrl`. Unset, it falls back to
+`BaseUrl`.
+
 ## Dependency injection (`AddDotwireHost`) - requires two extra packages
 
-The SDK itself depends only on `Microsoft.IdentityModel.JsonWebTokens`/`Tokens`, so it stays
-usable in any .NET app without pulling in ASP.NET Core or the generic host. Real DI
+The SDK itself has no package dependencies, so it stays usable in any .NET app without pulling in ASP.NET Core or the generic host. Real DI
 registration (`services.AddDotwireHost(...)`) needs `Microsoft.Extensions.DependencyInjection.Abstractions`
 and `Microsoft.Extensions.Configuration.Abstractions`, which this project deliberately does
 **not** reference - add them yourself if you want the extension method:
@@ -59,6 +90,7 @@ public static class DotwireHostServiceCollectionExtensions
         var options = new DotwireHostOptions
         {
             BaseUrl = new Uri(section["BaseUrl"]!),
+            RealtimeUrl = section["RealtimeUrl"] is { } rt0 ? new Uri(rt0) : null,
             Issuer = section["Issuer"]!,
             Audience = section["Audience"] ?? "dotwire",
             KeyId = section["KeyId"]!,
@@ -72,7 +104,7 @@ public static class DotwireHostServiceCollectionExtensions
         };
         return services.AddDotwireHost(o =>
         {
-            o.BaseUrl = options.BaseUrl; o.Issuer = options.Issuer; o.Audience = options.Audience;
+            o.BaseUrl = options.BaseUrl; o.RealtimeUrl = options.RealtimeUrl; o.Issuer = options.Issuer; o.Audience = options.Audience;
             o.KeyId = options.KeyId; o.PrivateKeyPem = options.PrivateKeyPem;
             o.AdminUserId = options.AdminUserId; o.AuditorUserId = options.AuditorUserId;
             o.DefaultTokenTtl = options.DefaultTokenTtl; o.RequestTimeout = options.RequestTimeout;
@@ -117,8 +149,9 @@ member. `MintToken` sets `dw:actor` only when you pass `actor`: tokens you hand 
 cannot be recorded in the audit log (`audit_unavailable`). The query works whether or not logging is
 enabled; a disabled log returns whatever earlier enabled periods recorded.
 
-Admin and auditor tokens are cached internally and re-minted one minute before their own
-expiry, so calling admin/auditor-scoped methods in a hot loop doesn't re-mint a token per call.
+Admin and auditor tokens, and the per-user tokens for member-scoped calls (keyed by user, role
+and actor, at most 1024), are cached internally and re-minted one minute before their own expiry,
+so calling these methods in a hot loop doesn't re-mint a token per call.
 
 ## System messages
 
@@ -154,14 +187,14 @@ the ack (the send already happened - never retry it). The webhook handler varian
 throwing `PostSend` instead, since the server's own postsend contract is best-effort and the
 send it describes has already happened either way.
 
-When the server runs with `Dotwire:HubSend:Enabled=true`, `POST /rooms/{roomId}/messages`
+When the server runs with `Dotwire:HubSend:Enabled=true` (the default), `POST /rooms/{roomId}/messages`
 shares one per-user send bucket with the hub `Send` method. The bucket is checked before the
 role and membership checks (a malformed body still gets `400` first), and an exhausted bucket
 returns `429` with `Retry-After`, surfaced as `DotwireApiException` with `Kind ==
 DotwireErrorKind.RateLimited` and `RetryAfter` set. Other errors keep their mapping: `403`
 `Forbidden`, `422` `PresendRejected`, `503` `Unavailable`. `SendAsUserAsync` never retries a
 `429` itself, and `Idempotency-Key` semantics are unchanged. This SDK has no hub transport:
-hub sending is member-facing and lives in `@dotwire/client` (`hubSend: true`), as with
+hub sending is member-facing and lives in `@dotwire/client` (`hubSend`, on by default), as with
 `Typing`.
 
 ```csharp
@@ -188,34 +221,46 @@ app.MapPost("/my-app/rooms/{roomId}/send", async (HttpRequest req, string userId
 
 If instead you've configured dotwire's own `Dotwire:Webhooks:Presend:Url`/`PostSend:Url` to
 point at your host, wire the same `Presend`/`PostSend` delegates through the matching
-handlers. `DotwireHostOptions.WebhookSecret` (the same value as the server's
-`Dotwire:Webhooks:Secret`) is required: the handlers throw without it unless you set
-`AllowUnsignedWebhooks = true`. They verify `X-Dotwire-Signature-V2` (HMAC-SHA256 of
-`"<X-Dotwire-Timestamp>.<raw body>"`), reject calls older than `WebhookTimestampTolerance`
-(default five minutes) and bodies larger than `MaxWebhookBodyBytes` (default 1 MiB, `413`).
-The body-only `X-Dotwire-Signature` is accepted only with `AllowLegacyWebhookSignatures = true`.
+handlers. dotwire sends every webhook body as an AES-256-GCM envelope
+(`application/octet-stream`, ARCHITECTURE.md "Webhooks"), and the handlers open it with
+`DotwireHostOptions.WebhookSecret`: base64 of at least 32 random bytes (`openssl rand -base64 32`),
+the same value as the server's `Dotwire:Webhooks:Secret`. An invalid or short secret throws in the
+`DotwireHostClient` constructor, and the handlers throw when no secret is set. They reject a
+timestamp more than `WebhookTimestampTolerance` (default five minutes) off and bodies larger than
+`MaxWebhookBodyBytes` (default 1 MiB, `413`); a stale timestamp or an envelope that doesn't open
+gets a bare `401` with body `{}`. The presend handler seals its verdict for that request, so the
+reply is binary too.
+
+`WebhookHeaders` carries only `X-Dotwire-Timestamp`, and `WebhookResult` is
+`(StatusCode, ContentType, Body)`: write all three to the response.
 
 ```csharp
-static WebhookHeaders Headers(HttpRequest req) => new(
-    req.Headers["X-Dotwire-Signature"], req.Headers["X-Dotwire-Timestamp"], req.Headers["X-Dotwire-Signature-V2"]);
+static WebhookHeaders Headers(HttpRequest req) => new(req.Headers["X-Dotwire-Timestamp"]);
 
-app.MapPost("/webhooks/presend", async (HttpRequest req) =>
+static async Task Write(HttpResponse res, WebhookResult result)
 {
-    var result = await client.HandlePresendWebhookAsync(req.Body, Headers(req));
-    return Results.Text(result.Json, "application/json", statusCode: result.StatusCode);
-});
+    res.StatusCode = result.StatusCode;
+    res.ContentType = result.ContentType;
+    await res.Body.WriteAsync(result.Body);
+}
 
-app.MapPost("/webhooks/postsend", async (HttpRequest req) =>
-{
-    var result = await client.HandlePostSendWebhookAsync(req.Body, Headers(req));
-    return Results.Text(result.Json, "application/json", statusCode: result.StatusCode);
-});
+app.MapPost("/webhooks/presend", async (HttpRequest req, HttpResponse res) =>
+    await Write(res, await client.HandlePresendWebhookAsync(req.Body, Headers(req), req.HttpContext.RequestAborted)));
+
+app.MapPost("/webhooks/postsend", async (HttpRequest req, HttpResponse res) =>
+    await Write(res, await client.HandlePostSendWebhookAsync(req.Body, Headers(req), req.HttpContext.RequestAborted)));
 ```
+
+A postsend or erasure request can be replayed within the timestamp window, so dedupe on
+`(RoomId, Seq)`. Webhook URLs must be `https` outside Development, and with hub sends on, presend
+runs on gateway nodes, so they need outbound access to your webhook URL. `AllowUnsignedWebhooks`,
+`AllowLegacyWebhookSignatures` and the `(Stream, string? signatureHeader)` overloads were removed
+in 0.7.0.
 
 ### Erasure notices
 
-`HandleErasureWebhookAsync` verifies and parses dotwire's erasure notices, using the same signature
-check, replay window and body cap as the postsend handler. Set `Erasure` to apply them. Delivery is
+`HandleErasureWebhookAsync` opens and parses dotwire's erasure notices, using the same envelope,
+timestamp window and body cap as the postsend handler. Set `Erasure` to apply them. Delivery is
 at least once, so the handler must be idempotent. If `Erasure` throws, the handler answers `500`, and
 dotwire retries the notice. Notices carry ids only and never content.
 
@@ -228,11 +273,8 @@ client.Erasure = async (notice, ct) =>
     await myStore.ApplyErasureAsync(notice, ct);
 };
 
-app.MapPost("/webhooks/erasure", async (HttpRequest req) =>
-{
-    var result = await client.HandleErasureWebhookAsync(req.Body, Headers(req));
-    return Results.Text(result.Json, "application/json", statusCode: result.StatusCode);
-});
+app.MapPost("/webhooks/erasure", async (HttpRequest req, HttpResponse res) =>
+    await Write(res, await client.HandleErasureWebhookAsync(req.Body, Headers(req), req.HttpContext.RequestAborted)));
 ```
 
 Do not re-derive hold or keep rules in the receiver. dotwire applied them before it listed a message.
@@ -378,8 +420,9 @@ await foreach (var evt in client.StreamEventsAsync(roomId, asUserId: "user-42"))
 
 By default (`StreamOptions.AutoResume = true`) a dropped connection reconnects with
 `Last-Event-ID` set to the last seen message seq, using exponential backoff (1s, capped at
-30s) and a freshly minted token per attempt - until cancelled or a `RevokedEvent` is
-yielded, which never triggers a reconnect.
+30s) and the cached per-user token (re-minted near expiry) on each attempt - until cancelled or a
+`RevokedEvent` is yielded, which never triggers a reconnect. The stream connects to `RealtimeUrl`
+when set, otherwise to `BaseUrl`.
 
 ## Errors
 

@@ -1,0 +1,8 @@
+{
+  "secret": "3oNBuT+CsklMVsN2fWN/olH+YdEJMEj4E5kUSPztk1k=",
+  "timestamp": 1800000000,
+  "plaintext": "{\"roomId\":\"55555555-5555-4555-8555-555555555555\",\"senderId\":\"golden-server\",\"content\":\"golden\",\"time\":\"2027-01-15T08:00:00+00:00\",\"source\":\"member\"}",
+  "request": "AbDvtoDtm3PukmFO7ehSXlgqVUrtEVHyWZGnrbhu9h17mCD3tI61S7Xyyo+r1ANlHFfAwh1S3ebuyhpDMdh/WNZk4SGgxOm89l0EPqXV09nMJSqsdzH9j2u8tjElmf1BiaaSFCRYxovGXn7QuixstW5NG62HYfMDiqC1IrLC0JWnqZIxHVaPVlHGgWv+oZH2XqxduEAD7JfNv0EHiNZq4IHWTg7B9LZh4Fxs3dyYDC1Nmwj2b1wC6sulgsvNohuCKpHiiqI=",
+  "replyPlaintext": "{\"allow\":true,\"content\":\"golden!\"}",
+  "reply": "AbwKd9feb3ExylhkpERRwL+9MxxecpUZXpgPbbXkx36zLJn9cl5Ns/c4wtbxgl7erXqMpXXXBQT1D/cFgxeQ5twXHQeTs+w83j0CusOTX+uHJHo="
+}

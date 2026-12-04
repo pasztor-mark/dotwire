@@ -7,7 +7,7 @@ using System.Text.Json.Serialization.Metadata;
 namespace Dotwire.Host;
 
 /// <summary>
-/// Host-side SDK: mints RS256 tokens with the host's private key and talks to dotwire over
+/// Host-side SDK: mints SLH-DSA tokens with the host's private key and talks to dotwire over
 /// HTTP. See <see cref="IDotwireHostClient"/> for the full surface and hook semantics.
 /// </summary>
 public sealed partial class DotwireHostClient : IDotwireHostClient

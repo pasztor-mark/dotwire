@@ -11,7 +11,7 @@ public class SlhDsaKeys
 
     public static readonly string[] Algorithms = [Sha2_256s, Sha2_128s];
 
-    public const string UnsupportedPlatform = "SLH-DSA requires Linux with OpenSSL 3.5 or later (e.g. dotwire image)."
+    public const string UnsupportedPlatform = "SLH-DSA requires Linux with OpenSSL 3.5 or later (e.g. dotwire image). "
                                               + "macOS and Windows are not supported. Run dotwire in Docker.";
 
     public static SlhDsaSecurityKey ImportPublicKey(string kid, string pem)

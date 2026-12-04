@@ -29,8 +29,8 @@ public static class TlsRules
         var urls = EndpointUrls(configuration);
         if (!urls.Any(u => u.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException(
-                "dotwire needs an HTTPS endpoint outside Development, e.g. ASPNETCORE_URLS=" +
-                "\"http://127.0.0.1:8080;https://+:8443\" with Kestrel__Certificates__Default__Path and __KeyPath.");
+                "dotwire needs an HTTPS endpoint outside Development, e.g. Kestrel__Endpoints__Https__Url=https://+:8443 " +
+                "with Kestrel__Endpoints__Https__Certificate__Path and __KeyPath, plus Kestrel__Endpoints__Http__Url=http://127.0.0.1:8080 for the health probe.");
 
         var exposed = urls.FirstOrDefault(u => u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !IsLoopback(u));
         if (exposed is not null)
@@ -41,7 +41,7 @@ public static class TlsRules
             || configuration.GetSection("Kestrel:Endpoints").GetChildren().Any(e => !string.IsNullOrEmpty(e["Certificate:Path"]));
         if (!hasCertificate)
             throw new InvalidOperationException(
-                "The HTTPS endpoint needs a certificate: set Kestrel:Certificates:Default:Path and :KeyPath " +
+                "The HTTPS endpoint needs a certificate: set Kestrel:Endpoints:Https:Certificate:Path and :KeyPath, which reload on change " +
                 "(PEM files; ECDSA P-384 recommended).");
     }
 

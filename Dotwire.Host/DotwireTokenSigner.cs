@@ -30,7 +30,7 @@ public sealed class DotwireTokenSigner : IDisposable
         catch (Exception ex) when (ex is ArgumentException or CryptographicException)
         {
             throw new ArgumentException(
-                "PrivateKeyPem is not an SLH-DSA private key. RSA keys are no longer supported; see UPGRADING.md, v0.6.1.",
+                "PrivateKeyPem is not an SLH-DSA private key. RSA keys are no longer supported; see UPGRADING.md, v0.7.0.",
                 nameof(options), ex);
         }
 

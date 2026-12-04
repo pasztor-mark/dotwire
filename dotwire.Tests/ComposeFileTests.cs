@@ -39,6 +39,22 @@ public class ComposeFileTests
     }
 
     [Fact]
+    public void ComposeFiles_RunPostgres18_AndEveryDotwireServiceInDevelopment()
+    {
+        foreach (var file in new[] { "compose.yaml", "compose.multinode.yaml" })
+        {
+            var text = File.ReadAllText(Path.Combine(RepoRoot(), file));
+            var lines = text.Split('\n');
+            var services = lines.Count(l => l.Contains("Dotwire__Encryption__ActiveKeyId:"));
+
+            Assert.DoesNotContain("pg17", text);
+            Assert.DoesNotContain("/var/lib/postgresql/data", text);
+            Assert.Contains("timescale/timescaledb:2.32.0-pg18@sha256:83952d54cfc74d9aebe4aba6ecf2af829c2bcf1f30058dded4c18ab3720a247a", text);
+            Assert.Equal(services, lines.Count(l => l.Contains("ASPNETCORE_ENVIRONMENT: Development")));
+        }
+    }
+
+    [Fact]
     public void ReadPool_HasAWarmFloor()
     {
         var line = File.ReadLines(Path.Combine(RepoRoot(), "compose.yaml")).Single(l => l.Contains("ConnectionStrings__PostgresRead"));
