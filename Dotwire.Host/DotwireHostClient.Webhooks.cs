@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 
@@ -6,13 +6,13 @@ namespace Dotwire.Host;
 
 public sealed partial class DotwireHostClient
 {
-    private const string SignaturePrefix = "sha256=";
-
-    public async Task<ClientSendResult> HandleClientSendAsync(Stream body, string senderUserId, CancellationToken ct = default)
+    public async Task<ClientSendResult> HandleClientSendAsync(Stream body, string senderUserId,
+        CancellationToken ct = default)
     {
         var bytes = await ReadBoundedAsync(body, _options.MaxWebhookBodyBytes, ct);
         if (bytes is null)
-            return new ClientSendResult(413, Serialize(new ApiErrorBody("payload_too_large")), null, "payload_too_large", null);
+            return new ClientSendResult(413, Serialize(new ApiErrorBody("payload_too_large")), null,
+                "payload_too_large", null);
 
         ClientSendRequest? request;
         try
@@ -33,37 +33,39 @@ public sealed partial class DotwireHostClient
         try
         {
             var ack = await SendAsUserAsync(request.RoomId, senderUserId, request.Content, request.IdempotencyKey, ct);
-            return new ClientSendResult(202, Serialize(ack, DotwireHostJsonContext.Default.SendMessageResult), ack, null, null);
+            return new ClientSendResult(202, Serialize(ack, DotwireHostJsonContext.Default.SendMessageResult), ack,
+                null, null);
         }
         catch (PresendRejectedException ex)
         {
-            return new ClientSendResult(422, Serialize(new ApiErrorBody("presend_rejected", ex.Reason)), null, "presend_rejected", ex.Reason);
+            return new ClientSendResult(422, Serialize(new ApiErrorBody("presend_rejected", ex.Reason)), null,
+                "presend_rejected", ex.Reason);
         }
         catch (DotwireApiException ex)
         {
             var status = (int)ex.StatusCode;
-            return new ClientSendResult(status, Serialize(new ApiErrorBody(ex.ErrorCode ?? "unknown_error", ex.Reason)), null, ex.ErrorCode, ex.Reason);
+            return new ClientSendResult(status, Serialize(new ApiErrorBody(ex.ErrorCode ?? "unknown_error", ex.Reason)),
+                null, ex.ErrorCode, ex.Reason);
         }
         catch (PostSendException ex)
         {
-            return new ClientSendResult(202, Serialize(ex.Sent, DotwireHostJsonContext.Default.SendMessageResult), ex.Sent, null, null);
+            return new ClientSendResult(202, Serialize(ex.Sent, DotwireHostJsonContext.Default.SendMessageResult),
+                ex.Sent, null, null);
         }
     }
 
-    public Task<WebhookResult> HandlePresendWebhookAsync(Stream body, string? signatureHeader, CancellationToken ct = default) =>
-        HandlePresendWebhookAsync(body, new WebhookHeaders(signatureHeader), ct);
+    private const string OctetStream = "application/octet-stream";
 
-    public async Task<WebhookResult> HandlePresendWebhookAsync(Stream body, WebhookHeaders headers, CancellationToken ct = default)
+    public async Task<WebhookResult> HandlePresendWebhookAsync(Stream body, WebhookHeaders headers,
+        CancellationToken ct = default)
     {
-        EnsureWebhookSecretConfigured();
-        var bytes = await ReadBoundedAsync(body, _options.MaxWebhookBodyBytes, ct);
-        if (bytes is null)
-            return PayloadTooLarge();
-        if (!VerifySignature(bytes, headers, DateTimeOffset.UtcNow))
-            return Unauthorized();
+        var secret = RequireWebhookSecret();
+        var (opened, failure) = await OpenWebhookAsync(body, headers, "presend", secret, ct);
+        if (failure is not null)
+            return failure;
 
-        var request = JsonSerializer.Deserialize(bytes, DotwireHostJsonContext.Default.PresendWebhookRequestDto)
-            ?? throw new JsonException("empty presend webhook body");
+        var request = JsonSerializer.Deserialize(opened!.Json, DotwireHostJsonContext.Default.PresendWebhookRequestDto)
+                      ?? throw new JsonException("empty presend webhook body");
 
         PresendWebhookResponseDto response;
         if (Presend is null)
@@ -78,29 +80,30 @@ public sealed partial class DotwireHostClient
                 : new PresendWebhookResponseDto(false, Reason: result.RejectionReason);
         }
 
-        return new WebhookResult(200, Serialize(response, DotwireHostJsonContext.Default.PresendWebhookResponseDto));
+        var reply = JsonSerializer.SerializeToUtf8Bytes(response,
+            DotwireHostJsonContext.Default.PresendWebhookResponseDto);
+        return new WebhookResult(200, OctetStream,
+            WebhookEnvelope.SealReply(secret, opened.Timestamp, opened.Salt, reply));
     }
 
-    public Task<WebhookResult> HandlePostSendWebhookAsync(Stream body, string? signatureHeader, CancellationToken ct = default) =>
-        HandlePostSendWebhookAsync(body, new WebhookHeaders(signatureHeader), ct);
-
-    public async Task<WebhookResult> HandlePostSendWebhookAsync(Stream body, WebhookHeaders headers, CancellationToken ct = default)
+    public async Task<WebhookResult> HandlePostSendWebhookAsync(Stream body, WebhookHeaders headers,
+        CancellationToken ct = default)
     {
-        EnsureWebhookSecretConfigured();
-        var bytes = await ReadBoundedAsync(body, _options.MaxWebhookBodyBytes, ct);
-        if (bytes is null)
-            return PayloadTooLarge();
-        if (!VerifySignature(bytes, headers, DateTimeOffset.UtcNow))
-            return Unauthorized();
+        var secret = RequireWebhookSecret();
+        var (opened, failure) = await OpenWebhookAsync(body, headers, "postsend", secret, ct);
+        if (failure is not null)
+            return failure;
 
-        var request = JsonSerializer.Deserialize(bytes, DotwireHostJsonContext.Default.PostSendWebhookRequestDto)
-            ?? throw new JsonException("empty postsend webhook body");
+        var request = JsonSerializer.Deserialize(opened!.Json, DotwireHostJsonContext.Default.PostSendWebhookRequestDto)
+                      ?? throw new JsonException("empty postsend webhook body");
 
         if (PostSend is not null)
         {
             try
             {
-                await PostSend(new PostSendContext(request.RoomId, request.Seq, request.Time, request.Content, request.SenderId), ct);
+                await PostSend(
+                    new PostSendContext(request.RoomId, request.Seq, request.Time, request.Content, request.SenderId),
+                    ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -108,20 +111,19 @@ public sealed partial class DotwireHostClient
             }
         }
 
-        return new WebhookResult(200, "{}");
+        return Json(200, "{}");
     }
 
-    public async Task<WebhookResult> HandleErasureWebhookAsync(Stream body, WebhookHeaders headers, CancellationToken ct = default)
+    public async Task<WebhookResult> HandleErasureWebhookAsync(Stream body, WebhookHeaders headers,
+        CancellationToken ct = default)
     {
-        EnsureWebhookSecretConfigured();
-        var bytes = await ReadBoundedAsync(body, _options.MaxWebhookBodyBytes, ct);
-        if (bytes is null)
-            return PayloadTooLarge();
-        if (!VerifySignature(bytes, headers, DateTimeOffset.UtcNow))
-            return Unauthorized();
+        var secret = RequireWebhookSecret();
+        var (opened, failure) = await OpenWebhookAsync(body, headers, "erasure", secret, ct);
+        if (failure is not null)
+            return failure;
 
-        var notice = JsonSerializer.Deserialize(bytes, DotwireHostJsonContext.Default.ErasureNotice)
-            ?? throw new JsonException("empty erasure webhook body");
+        var notice = JsonSerializer.Deserialize(opened!.Json, DotwireHostJsonContext.Default.ErasureNotice)
+                     ?? throw new JsonException("empty erasure webhook body");
 
         if (Erasure is not null)
         {
@@ -131,58 +133,44 @@ public sealed partial class DotwireHostClient
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                return new WebhookResult(500, Serialize(new ApiErrorBody("erasure_handler_failed")));
+                return Json(500, Serialize(new ApiErrorBody("erasure_handler_failed")));
             }
         }
 
-        return new WebhookResult(200, "{}");
+        return Json(200, "{}");
     }
 
-    private void EnsureWebhookSecretConfigured()
+    private sealed record OpenedWebhook(byte[] Json, long Timestamp, byte[] Salt);
+
+    private async Task<(OpenedWebhook? Opened, WebhookResult? Failure)> OpenWebhookAsync(
+        Stream body, WebhookHeaders headers, string eventName, byte[] secret, CancellationToken ct)
     {
-        if (string.IsNullOrEmpty(_options.WebhookSecret) && !_options.AllowUnsignedWebhooks)
-            throw new InvalidOperationException(
-                "DotwireHostOptions.WebhookSecret is required to handle webhooks; set AllowUnsignedWebhooks = true to accept unsigned calls.");
+        var envelope = await ReadBoundedAsync(body, _options.MaxWebhookBodyBytes, ct);
+        if (envelope is null)
+            return (null, PayloadTooLarge());
+
+        if (!long.TryParse(headers.Timestamp, NumberStyles.None, CultureInfo.InvariantCulture, out var timestamp)
+            || Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - timestamp) >
+            _options.WebhookTimestampTolerance.TotalSeconds)
+            return (null, Unauthorized());
+
+        var json = WebhookEnvelope.OpenRequest(secret, eventName, timestamp, envelope);
+        return json is null
+            ? (null, Unauthorized())
+            : (new OpenedWebhook(json, timestamp, WebhookEnvelope.SaltOf(envelope)), null);
     }
 
-    internal bool VerifySignature(byte[] body, WebhookHeaders headers, DateTimeOffset now)
-    {
-        if (string.IsNullOrEmpty(_options.WebhookSecret))
-            return _options.AllowUnsignedWebhooks;
+    private byte[] RequireWebhookSecret() =>
+        _webhookSecret ?? throw new InvalidOperationException(
+            "DotwireHostOptions.WebhookSecret is required to handle webhooks: base64 of at least 32 random bytes " +
+            "(openssl rand -base64 32), the same value as dotwire's Dotwire:Webhooks:Secret.");
 
-        var key = Encoding.UTF8.GetBytes(_options.WebhookSecret);
+    private static WebhookResult Json(int status, string json) =>
+        new(status, "application/json", Encoding.UTF8.GetBytes(json));
 
-        if (!string.IsNullOrEmpty(headers.SignatureV2) && !string.IsNullOrEmpty(headers.Timestamp))
-        {
-            if (!long.TryParse(headers.Timestamp, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var unix))
-                return false;
-            if ((now - DateTimeOffset.FromUnixTimeSeconds(unix)).Duration() > _options.WebhookTimestampTolerance)
-                return false;
+    private static WebhookResult Unauthorized() => Json(401, "{}");
 
-            var prefix = Encoding.UTF8.GetBytes(headers.Timestamp + ".");
-            var payload = new byte[prefix.Length + body.Length];
-            prefix.CopyTo(payload, 0);
-            body.CopyTo(payload, prefix.Length);
-            return SignatureMatches(key, payload, headers.SignatureV2);
-        }
-
-        return _options.AllowLegacyWebhookSignatures && SignatureMatches(key, body, headers.Signature);
-    }
-
-    private static bool SignatureMatches(byte[] key, byte[] payload, string? header)
-    {
-        if (string.IsNullOrEmpty(header) || !header.StartsWith(SignaturePrefix, StringComparison.Ordinal))
-            return false;
-
-        var computedHex = Convert.ToHexString(HMACSHA256.HashData(key, payload)).ToLowerInvariant();
-        return CryptographicOperations.FixedTimeEquals(
-            Encoding.UTF8.GetBytes(computedHex),
-            Encoding.UTF8.GetBytes(header[SignaturePrefix.Length..]));
-    }
-
-    private static WebhookResult Unauthorized() => new(401, Serialize(new ApiErrorBody("invalid_signature")));
-
-    private static WebhookResult PayloadTooLarge() => new(413, Serialize(new ApiErrorBody("payload_too_large")));
+    private static WebhookResult PayloadTooLarge() => Json(413, Serialize(new ApiErrorBody("payload_too_large")));
 
     private static async Task<byte[]?> ReadBoundedAsync(Stream stream, int maxBytes, CancellationToken ct)
     {
@@ -195,6 +183,7 @@ public sealed partial class DotwireHostClient
                 return null;
             buffer.Write(chunk, 0, read);
         }
+
         return buffer.ToArray();
     }
 

@@ -5,6 +5,7 @@ services:
     restart: always
     ports:
       - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
       - "127.0.0.1:8404:8404"
     environment:
       HAPROXY_STATS_PASSWORD: "${HAPROXY_STATS_PASSWORD:?set HAPROXY_STATS_PASSWORD in .env}"
@@ -17,7 +18,7 @@ services:
 
   # WS holders
   dotwire-gateway-1:
-    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.6.0}
+    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.7.0}
     build:
       context: .
       dockerfile: dotwire/Dockerfile
@@ -31,6 +32,8 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
     environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_URLS: "http://+:8080"
       DOTNET_gcServer: "1"
       DOTNET_GCDynamicAdaptationMode: "1"
       Dotwire__Role: "Gateway"
@@ -77,7 +80,7 @@ services:
         condition: service_healthy
 
   dotwire-gateway-2:
-    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.6.0}
+    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.7.0}
     build:
       context: .
       dockerfile: dotwire/Dockerfile
@@ -91,6 +94,8 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
     environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_URLS: "http://+:8080"
       DOTNET_gcServer: "1"
       DOTNET_GCDynamicAdaptationMode: "1"
       Dotwire__Role: "Gateway"
@@ -138,7 +143,7 @@ services:
 
   # Rest and postgres
   dotwire-api-1:
-    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.6.0}
+    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.7.0}
     build:
       context: .
       dockerfile: dotwire/Dockerfile
@@ -152,6 +157,8 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
     environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_URLS: "http://+:8080"
       DOTNET_gcServer: "1"
       DOTNET_GCDynamicAdaptationMode: "1"
       Dotwire__Role: "Api"
@@ -283,7 +290,7 @@ services:
       retries: 10
   # Pg primary + replica
   postgres-primary:
-    image: timescale/timescaledb:2.32.0-pg17
+    image: timescale/timescaledb:2.32.0-pg18@sha256:83952d54cfc74d9aebe4aba6ecf2af829c2bcf1f30058dded4c18ab3720a247a
     restart: always
     command: >
       bash -c "
@@ -292,9 +299,9 @@ services:
         until pg_isready -U dotwire -d dotwire -h 127.0.0.1; do sleep 0.5; done
         psql -U dotwire -d dotwire -h 127.0.0.1 -tAc \"SELECT 1 FROM pg_roles WHERE rolname = 'replicator'\" | grep -q 1 ||
           psql -U dotwire -d dotwire -h 127.0.0.1 -c \"CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '$$POSTGRES_REPLICATION_PASSWORD'\"
-        if ! grep -q 'host replication replicator samenet scram-sha-256' /var/lib/postgresql/data/pg_hba.conf; then
-          sed -i '/^host replication all all/d' /var/lib/postgresql/data/pg_hba.conf
-          echo 'host replication replicator samenet scram-sha-256' >> /var/lib/postgresql/data/pg_hba.conf
+        if ! grep -q 'host replication replicator samenet scram-sha-256' $$PGDATA/pg_hba.conf; then
+          sed -i '/^host replication all all/d' $$PGDATA/pg_hba.conf
+          echo 'host replication replicator samenet scram-sha-256' >> $$PGDATA/pg_hba.conf
           psql -U dotwire -d dotwire -h 127.0.0.1 -c 'SELECT pg_reload_conf();'
         fi
         wait $$PID
@@ -305,7 +312,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:?set POSTGRES_REPLICATION_PASSWORD in .env}
     volumes:
-      - pgdata-primary:/var/lib/postgresql/data
+      - pgdata-primary:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U dotwire -d dotwire"]
       interval: 5s
@@ -313,25 +320,25 @@ services:
       retries: 10
 
   postgres-replica:
-    image: timescale/timescaledb:2.32.0-pg17
+    image: timescale/timescaledb:2.32.0-pg18@sha256:83952d54cfc74d9aebe4aba6ecf2af829c2bcf1f30058dded4c18ab3720a247a
     restart: always
     depends_on:
       postgres-primary:
         condition: service_healthy
     command: >
       bash -c "
-        rm -rf /var/lib/postgresql/data/* &&
-        until pg_basebackup -h postgres-primary -D /var/lib/postgresql/data -U replicator -vP -w -R; do
+        rm -rf $$PGDATA &&
+        until pg_basebackup -h postgres-primary -D $$PGDATA -U replicator -vP -w -R; do
           sleep 1
         done &&
-        chown -R postgres:postgres /var/lib/postgresql/data &&
-        chmod 700 /var/lib/postgresql/data &&
+        chown -R postgres:postgres /var/lib/postgresql &&
+        chmod 700 $$PGDATA &&
         exec gosu postgres postgres -c shared_buffers=256MB -c work_mem=16MB -c max_connections=200 -c hot_standby=on
       "
     environment:
       PGPASSWORD: ${POSTGRES_REPLICATION_PASSWORD:?set POSTGRES_REPLICATION_PASSWORD in .env}
     volumes:
-      - pgdata-replica:/var/lib/postgresql/data
+      - pgdata-replica:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U dotwire -d dotwire"]
       interval: 5s

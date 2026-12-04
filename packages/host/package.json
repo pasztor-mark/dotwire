@@ -1,6 +1,6 @@
 {
   "name": "@dotwire/host",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Server-side SDK for dotwire: mint tokens, manage roles and membership, send/inject/redact messages, read audit logs, and run moderation, all from a host backend.",
   "repository": {
     "type": "git",
@@ -23,7 +23,7 @@
   ],
   "sideEffects": false,
   "engines": {
-    "node": ">=22"
+    "node": ">=24.8.0"
   },
   "scripts": {
     "build": "tsup",
@@ -38,11 +38,8 @@
   ],
   "license": "Apache-2.0",
   "type": "module",
-  "dependencies": {
-    "jose": "^6.2.18"
-  },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "tsup": "^9.0.0",
     "typescript": "^5.8.0"
   }

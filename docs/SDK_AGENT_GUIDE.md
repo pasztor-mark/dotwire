@@ -1,6 +1,6 @@
 # SDK guide for coding agents
 
-Use this guide when adding dotwire chat to a host application. dotwire stores room membership and messages; the host application owns users, profiles, authentication, and the RS256 private key. Keep the private key on the server. The browser receives a short-lived dotwire token from an authenticated host endpoint.
+Use this guide when adding dotwire chat to a host application. dotwire stores room membership and messages; the host application owns users, profiles, authentication, and the SLH-DSA private key that signs dotwire tokens. Keep the private key on the server. The browser receives a short-lived dotwire token from an authenticated host endpoint.
 
 ## Choose the SDK
 
@@ -11,13 +11,13 @@ Use this guide when adding dotwire chat to a host application. dotwire stores ro
 | `@dotwire/client` | Browser or JavaScript client | Subscribe to rooms, send messages, load history and participants, show typing and presence |
 | `@dotwire/react` | React client | Provider and hooks for messages, typing, presence, and connection state; use its underlying client for participants |
 
-There is no .NET member client SDK in this repository. A .NET backend uses `Dotwire.Host`; a browser uses `@dotwire/client` or `@dotwire/react`. Pick one host SDK for the host's language. The host SDKs use dotwire's HTTP API and do not need direct database access.
+There is no .NET member client SDK in this repository. A .NET backend uses `Dotwire.Host`; a browser uses `@dotwire/client` or `@dotwire/react`. Pick one host SDK for the host's language. `Dotwire.Host` needs .NET 10 on Linux with OpenSSL 3.5 or later (Windows and macOS .NET can't sign SLH-DSA, so run it in Docker there); `@dotwire/host` needs Node 24.8.0 or later. The host SDKs use dotwire's HTTP API and do not need direct database access.
 
 ## Integration order
 
-1. Run the dotwire service with Postgres and NATS. Configure dotwire with the host's **public** signing key, issuer, and audience. Keep the corresponding private key in the host.
+1. Run the dotwire service with Postgres and NATS. Configure dotwire with the host's **public** SLH-DSA key (`Auth:Keys:{kid}`, inline PEM), issuer, and audience. Keep the corresponding PKCS#8 private key in the host. AUTH.md, "Key exchange & rotation," shows how to generate the pair.
 2. In the host, grant each user a `member` role and add them to rooms. Dotwire checks the role and room membership in its own tables; a token alone does not grant a room.
-3. Expose an authenticated host endpoint that mints a dotwire token for the current host user. Derive the user ID from the host session, not a caller-supplied request body.
+3. Expose an authenticated host endpoint that mints a dotwire token for the current host user. Derive the user ID from the host session, not a caller-supplied request body. Signing takes a few hundred milliseconds of CPU and a token is up to about 40 KB, so cache each user's token in the host and reuse it until about a minute before it expires; never mint per request.
 4. Point the member SDK at dotwire and at that token endpoint. Subscribe to a room and load history.
 5. Fetch `GET /rooms/{roomId}/participants` through the SDK when the UI needs the current member IDs. Resolve usernames and avatars through a host-owned batch user lookup. Cache those profiles in the frontend according to the host's policy.
 
@@ -68,6 +68,8 @@ const userIds = await room.getParticipants();
 const ack = await room.sendMessage('Hello');
 ```
 
+Sends go over the open hub connection by default (`hubSend`), with REST as the fallback. When dotwire's gateways and API nodes have separate hostnames, also pass `realtimeUrl` (the gateway hostname); the host SDKs take `realtimeUrl` / `RealtimeUrl` for their SSE stream in the same way.
+
 Use `ack.seq` as the room message's ordering token. A send acknowledgement means JetStream accepted the message; history may lag briefly. `getParticipants()` is a membership list, not a presence snapshot. Presence events describe who is currently connected.
 
 ## `@dotwire/react` (React member client)
@@ -91,5 +93,5 @@ Leave every setting at its default unless the host's scenario needs a change. Be
 1. Read the host's deployment files (compose, `.env`, connection strings, node roles, rate limits) to see what is already set.
 2. Ask the host owner a few short questions: expected concurrent REST clients and peak messages per second; one node or several; whether the database is on another network; how quickly a removed member must lose access; any retention or compliance needs. Do not ask them to benchmark.
 3. Pick the row of the "Recommended settings by scenario" table in the README that matches the expected traffic, apply it, and state which values are measured and which are untested guesses.
-4. Never relax a security setting (`AllowInsecure*`, `RateLimits:Enabled`, encryption options) without the owner's explicit approval.
+4. Never relax a security setting (`AllowInsecure*`, `RateLimits:Enabled`, encryption options, TLS settings) without the owner's explicit approval. Outside `Development`, dotwire refuses to start without TLS to Postgres and NATS and its own HTTPS endpoint; never work around that by setting `ASPNETCORE_ENVIRONMENT=Development` in production. Any proxy in front of dotwire must be TCP passthrough (ARCHITECTURE.md, "Deployment posture").
 5. Never change `Nats:RoomsSubjectFilter`, NATS stream, subject or consumer names, or the encryption keys.

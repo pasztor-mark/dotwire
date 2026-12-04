@@ -2,6 +2,7 @@ using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
 using Dotwire.Api;
+using Dotwire.Auth;
 using Dotwire.Configuration;
 using Dotwire.Crypto;
 using Dotwire.Nats;
@@ -169,7 +170,7 @@ public class AccessWindowTests(WebApplicationFactory<Program> factory) : IClassF
             new TypingThrottle(),
             new UserConnectionLimiter(Options.Create(new DotwireOptions())),
             nats, Options.Create(new NatsOptions()), null!, null!, Options.Create(new DotwireOptions()),
-            TestMetrics.Create().Metrics, log)
+            TestMetrics.Create().Metrics, log, new RoomAccessCheck(new FakeAccessStore(), TestMetrics.Create().Metrics, null, null))
         {
             Context = new NoExpContext(),
         };

@@ -12,9 +12,16 @@ public static class PostgresDataSources
     public const string Read = "postgres-read";
     public const string Write = "postgres-write";
 
+    public static NpgsqlDataSourceBuilder Builder(string connectionString, string name)
+    {
+        var builder = new NpgsqlDataSourceBuilder(connectionString) { Name = name };
+        builder.ConnectionStringBuilder.GssEncryptionMode = GssEncryptionMode.Disable;
+        return builder;
+    }
+
     public static NpgsqlDataSource Create(string connectionString, string poolName, bool noResetOnClose = false)
     {
-        var builder = new NpgsqlDataSourceBuilder(connectionString) { Name = poolName };
+        var builder = Builder(connectionString, poolName);
         if (builder.ConnectionStringBuilder.MaxAutoPrepare == 0)
             builder.ConnectionStringBuilder.MaxAutoPrepare = 64;
         if (noResetOnClose)

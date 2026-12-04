@@ -25,11 +25,17 @@ the doc section linked.
 - **At-rest encryption (AES-256-GCM, both stores).** Message content is encrypted
   before it is published to JetStream, so neither the NATS file store nor Postgres ever holds
   plaintext content at rest. See ARCHITECTURE.md, "Encryption at rest & data lifecycle."
-- **TLS in transit.** Client and inter-service traffic is expected to run over TLS; TLS
-  termination and certificate management are a host deployment concern (see "Shared
-  responsibility matrix" below). The bundled compose files and HAProxy config are plain-HTTP,
-  loopback-bound development topologies, not a TLS deployment. JWKS URLs and webhook URLs must
-  be `https` unless explicitly overridden.
+- **TLS in transit (post-quantum hybrid).** dotwire terminates client TLS itself (Kestrel, from
+  PEM files), and every TLS connection it accepts or makes, to clients, Postgres, NATS and webhook
+  receivers, uses TLS 1.3 with the hybrid `X25519MLKEM768` key exchange only; peers without it are
+  refused. Outside `Development`, startup refuses unless Postgres connections use
+  `SslMode=VerifyFull`, every NATS URL is `tls://`, webhook URLs are `https`, and dotwire has an
+  HTTPS endpoint with plain HTTP bound to loopback only. Postgres GSSAPI (Kerberos) session encryption is always
+  disabled, so it can't take the place of TLS. Certificates, their CA and their renewal
+  remain a host deployment concern (see "Shared responsibility matrix" below). The bundled
+  `compose.yaml` and `compose.multinode.yaml` run in `Development`, plain HTTP on loopback, for
+  local use only; `compose.tls.yaml` and `compose.multinode.tls.yaml` are reference TLS
+  topologies. See ARCHITECTURE.md, "Deployment posture," and "Post-quantum posture" below.
 - **Hash-chained, append-only audit log, with logged audit access and a verify endpoint.** A
   single durable consumer computes `hash = SHA-256(prev_hash ‖ canonical_event)` over every
   audit event and batch-inserts the results into an append-only Postgres table; UPDATE/DELETE
@@ -51,10 +57,10 @@ the doc section linked.
   refused, never served unlogged. Whether to enable it is the host's decision, and the risk analysis should
   record it either way. See ARCHITECTURE.md, "Access log."
 - **Role cross-check + membership authorization pipeline.** Every authenticated request
-  verifies the JWT signature and standard claims, then cross-checks the token's `dw:role`
+  verifies the JWT signature (SLH-DSA) and standard claims, then cross-checks the token's `dw:role`
   claim against the service-side `user_roles` table — the table is authoritative, not the
-  claim — before checking room membership against `room_members` at connect time. See AUTH.md,
-  "Authorization pipeline."
+  claim — before checking room membership against `room_members` at connect time, and again on
+  every send, REST or hub. See AUTH.md, "Authorization pipeline."
 - **Redact/delete message API** (admin role). Physically removes a message's content from
   Postgres and deletes it from JetStream by stream sequence (secure erase), rather than a
   soft-delete flag. Redaction emits an audit event carrying ids only, so the hash chain
@@ -98,7 +104,7 @@ the doc section linked.
   retention is paused. Only the audited emergency-delete path bypasses a hold. Placing and releasing a
   hold each emit an ids-only audit event, and `matterRef` never enters the audit log.
 - **Erasure notices (durable webhook).** When `Dotwire:Webhooks:Erasure:Url` is set, every redaction
-  and every erasure pass sends a signed `ErasureNotice` that lists the exact `(roomId, seq)` pairs
+  and every erasure pass sends a sealed (AES-256-GCM) `ErasureNotice` that lists the exact `(roomId, seq)` pairs
   affected. Notices go through a durable JetStream work queue, so delivery is at-least-once and
   receivers must deduplicate. Notices carry ids only. Each failed delivery attempt is logged and
   counted as `dotwire.webhook.erasure.failed`.
@@ -110,9 +116,10 @@ the doc section linked.
   (`Dotwire:AccessLog:Enabled`, `Dotwire:AccessLog:RetentionDays`) are config-only in the same way.
 - **Key rotation (both key systems).** dotwire's AES-256-GCM at-rest encryption keys rotate by
   introducing a new key id for new messages while old keys are retained to decrypt old
-  messages — no mass re-encryption. The host's RS256 JWT signing keys rotate independently, via
-  a new `kid` published at a JWKS endpoint or added to inline config. See AUTH.md, "The two key
-  systems (do not confuse them)" and "Key exchange & rotation."
+  messages — no mass re-encryption. The host's SLH-DSA JWT signing keys rotate independently,
+  by adding a new `kid` to the inline `Auth:Keys` configuration on every node; there is no JWKS
+  endpoint to fetch keys from. See AUTH.md, "The two key systems (do not confuse them)" and "Key
+  exchange & rotation."
 - **Operational metrics without identifiers.** dotwire exports OpenTelemetry metrics over OTLP, on by
   default; `Dotwire__DisableMetrics=true` turns them off. Metrics carry no room, message, user or
   sender ids, no subjects, no SQL text and no content. Third-party meter tags are dropped or
@@ -120,6 +127,49 @@ the doc section linked.
   them on). When on, an allowlist processor keeps only method, route template, status, error type,
   RPC and database-operation tags, and drops spans that carry exception events. See ARCHITECTURE.md,
   "Observability," and README, "Metrics" and "Tracing."
+
+## Post-quantum posture
+
+Since v0.7.0 dotwire assumes that RSA is broken and treats elliptic curves the same way, treats
+lattice schemes (ML-KEM, ML-DSA) as unproven, and trusts only SHA-2 and AES. This follows the
+2026-12-02 joint statement by ONCD, NSA and CISA urging a fast move away from cryptography that
+recent advances affect. Whether this posture satisfies a given framework's "state of the art"
+requirement is our reading; confirm it with counsel.
+
+| Primitive | Used for | Rests on |
+|---|---|---|
+| SLH-DSA-SHA2-256s (or -128s) | Host token signatures (AUTH.md) | SHA-2 |
+| AES-256-GCM, HKDF-SHA256 | Content at rest, webhook envelopes and presend verdicts | AES and SHA-2 |
+| SHA-256 hash chain | Audit log integrity | SHA-2 |
+| TLS 1.3, `X25519MLKEM768` | Every connection dotwire accepts or makes | X25519 *and* ML-KEM-768 (an attacker must break both) |
+| TLS certificates (ECDSA P-384 recommended) | Server identity on every TLS connection | Elliptic curves: see the first residual risk |
+
+**Residual risks.**
+
+- **Forged TLS certificates (a real risk under this threat model, not a theoretical one).**
+  Certificates are ECDSA or RSA signatures, so an attacker on the network path who can forge one
+  can impersonate any TLS server; the hybrid key exchange doesn't stop that.
+  - Still holds: tokens can't be forged (SLH-DSA), webhook bodies and presend verdicts stay
+    sealed, message content stays encrypted in NATS and Postgres, verification keys are inline
+    (no key fetch to hijack), and the audit chain shows tampering.
+  - Doesn't hold: bearer tokens can be stolen in transit and reused until they expire; presence,
+    typing and other metadata are readable; Postgres and NATS passwords are readable.
+  - Recommended: `Auth:MaxTokenLifetimeMinutes` of 15 or less (dotwire closes hub connections when
+    their token expires), and dotwire's internal links (Postgres, NATS, node to node) inside
+    **WireGuard with a `PresharedKey`**. The symmetric preshared key keeps those links confidential
+    even if X25519 and ML-KEM both fall; WireGuard without a preshared key is plain Curve25519 and
+    doesn't help.
+- **The key exchange.** With elliptic curves assumed broken, `X25519MLKEM768` is only as strong as
+  ML-KEM-768, which this posture treats as unproven. It is still the best option available: no
+  hash-only key exchange exists.
+- **Webhook replay within the timestamp window.** A captured postsend or erasure request can be
+  replayed within 300 s, as before; receivers dedupe on `(roomId, seq)` and handle erasure
+  notices idempotently. Presend verdicts can't be replayed, because each is bound to its request.
+- **L7 edges with 128s keys.** A deployment that puts an L7 edge (such as Cloudflare) in front of
+  dotwire with 128s keys lets that edge see plaintext; post-quantum TLS on the browser side is
+  then the edge's responsibility.
+- **Everything rests on SHA-2 and AES**, as the audit chain and at-rest encryption already did. A
+  break in either would affect every control above.
 
 ## Control mappings
 
@@ -133,7 +183,7 @@ full control environment, of which dotwire's technical controls are one input.
 | Framework requirement | dotwire mechanism | Host obligation |
 |---|---|---|
 | CC6.1 / CC6.6 — logical access controls | JWT signature/claims verification + role cross-check pipeline against `user_roles` and `room_members` (AUTH.md) | Manage who holds `admin`/`auditor` roles; issue and scope host-side JWTs correctly |
-| CC6.7 — transmission and at-rest protection | TLS in transit + AES-256-GCM at-rest encryption (ARCHITECTURE.md) | Terminate and manage TLS; supply and custody the encryption key in production |
+| CC6.7 — transmission and at-rest protection | TLS 1.3 with `X25519MLKEM768` only, terminated by dotwire, with `VerifyFull` Postgres and `tls://` NATS enforced outside Development; sealed webhook bodies; AES-256-GCM at-rest encryption (ARCHITECTURE.md) | Issue, custody and renew dotwire's, Postgres's and NATS's certificates; keep any proxy TCP passthrough; supply and custody the encryption key in production |
 | CC7.2 / CC7.3 — system monitoring and incident detection | Hash-chained audit log, including self-logging of audit access (ARCHITECTURE.md); with `Dotwire:AccessLog:Enabled=true`, the access log of member windows and history reads, with self-logged queries (ARCHITECTURE.md, "Access log"); OpenTelemetry metrics for writer lag against the ROOMS max age, audit backlog against its cap, audit-writer presence, audit `503`s, and access-log `503`s and dropped closes (README, "Metrics") | Monitor the audit and access logs and the OTLP metrics operationally, alert on the README thresholds; define and run an incident response process |
 | CC8.1 — change management | *(no dotwire mechanism — see Host obligation)* | Host owns change management for its deployment: release approval, testing, and rollout process for dotwire and its configuration |
 
@@ -145,7 +195,7 @@ full control environment, of which dotwire's technical controls are one input.
 | A.8.10 — information deletion | Redact/delete message API, account erasure (`anonymize` or `delete`), legal holds that block erasure and pause retention, and configurable retention (content and metadata) (ARCHITECTURE.md) | Choose and enforce a retention policy and a hold procedure; record hold placement and release; invoke redaction, erasure and DSAR endpoints as part of an operational process |
 | A.8.12 — data leakage prevention | AES-256-GCM at-rest encryption; audit events never contain message content, only ids | Prevent leakage in host-side systems (logs, backups, exports) outside dotwire's boundary |
 | A.8.15 — logging | Hash-chained, append-only audit log of admin, auditor and compliance actions (ARCHITECTURE.md). With `Dotwire:AccessLog:Enabled=true`, an append-only access log of member live windows and history reads, ids only, queried through `GET /audit/access`. With the access log off (the default), member reads and live deliveries are not logged | Ship/retain logs per organizational policy; enable the access log or record in the risk analysis why it is off; review the audit and access logs periodically |
-| A.8.24 — use of cryptography | Both key systems: AES-256-GCM at-rest encryption keys and RS256 JWT signing keys (AUTH.md, "The two key systems") | Custody and rotate the encryption key and JWT private key; document key management procedures |
+| A.8.24 — use of cryptography | Both key systems: AES-256-GCM at-rest encryption keys and SLH-DSA JWT signing keys (AUTH.md, "The two key systems"); AES-256-GCM webhook envelopes from a shared secret; TLS key exchange limited to `X25519MLKEM768` (this document, "Post-quantum posture") | Custody and rotate the encryption key, the JWT private key, the webhook secret and the TLS certificates; document key management procedures |
 
 **Operator note (CC6.1, CC6.6 and A.5.15):** the mappings above describe the default configuration,
 with the REST auth cache off. Enabling `Dotwire:AuthCacheSeconds` widens the REST revocation window to
@@ -159,7 +209,7 @@ policy. Keep the value as low as load allows.
 | §164.312(a) — access control | Role cross-check + membership authorization pipeline (AUTH.md) | Assign unique user identities on the host side; manage emergency access procedures |
 | §164.312(b) — audit controls | **Covered when `Dotwire:AccessLog:Enabled=true`**, subject to the access-log limitations under "Accepted limitations" (our reading; confirm with counsel). The hash-chained audit log (ARCHITECTURE.md) records admin, auditor and compliance actions. The access log records each member's live windows (who, which room, via hub or SSE, when opened and closed, and why, or the upper bound if the close was lost) and each history page served (who, which room, seq range, count, when), queryable through `GET /audit/access`. With the access log off (the default), member activity is not recorded anywhere | Enable the access log, review its output as part of an operational compliance program, and set `RetentionDays` per `docs/compliance-presets.md`; or record in the risk analysis why it is off, and record access to ePHI in chat by other means |
 | §164.312(c)(1) — integrity | Hash chain (`hash = SHA-256(prev_hash ‖ canonical_event)`) with daily checkpoint anchors and a `GET /audit/verify` endpoint, enabling tamper detection via chain verification | Act on integrity-verification failures; archive `audit_checkpoints` rows to independent cold storage on a regular cadence so a verification anchor survives even if the live database is compromised, and retain checkpoint verification records |
-| §164.312(e) — transmission security | TLS in transit + AES-256-GCM at-rest encryption for content that traverses JetStream | Terminate and configure TLS correctly for the deployment's network topology |
+| §164.312(e) — transmission security | TLS 1.3 with `X25519MLKEM768` only on every connection dotwire accepts or makes, enforced outside Development; sealed webhook bodies; AES-256-GCM at-rest encryption for content that traverses JetStream | Issue and renew certificates, keep proxies TCP passthrough, and run Postgres 18+ and NATS with the hybrid group for the deployment's network topology |
 | *(not addressed by dotwire)* | — | Business Associate Agreement (BAA), and all administrative and physical safeguards, are entirely host obligations — dotwire is software, not a covered entity or business associate |
 
 ### GDPR
@@ -170,13 +220,13 @@ The article mappings below are our reading of each clause. Confirm them with cou
 |---|---|---|
 | Art. 15 — right of access | DSAR export endpoint (decrypted messages, memberships, roles, audit references, and access-log rows where the user is the subject or the actor) | Authenticate and fulfill the data subject's request through the endpoint within the legal deadline |
 | Art. 17 — right to erasure | Redaction and account erasure (`anonymize` or `delete`); legal holds and keep periods are respected, and an erasure that is blocked finishes automatically when they end; JetStream copies are deleted; the hash chain survives because audit events carry ids only, never content | Delete the identity in the host's user table; review identifying free text, which anonymization does not remove; choose `delete` for DMs and small rooms; decide and execute erasure for host-side copies dotwire has no visibility into |
-| Art. 17(2) and Art. 19 — notification of recipients | Erasure-notice webhook: a signed `ErasureNotice` per redaction and per erasure pass, listing the affected `(roomId, seq)` pairs, through a durable queue | Forward the notice to every recipient the host gave the data to; deduplicate, since delivery is at-least-once; apply the listed changes without re-deriving hold or keep rules |
+| Art. 17(2) and Art. 19 — notification of recipients | Erasure-notice webhook: a sealed `ErasureNotice` per redaction and per erasure pass, listing the affected `(roomId, seq)` pairs, through a durable queue | Forward the notice to every recipient the host gave the data to; deduplicate, since delivery is at-least-once; apply the listed changes without re-deriving hold or keep rules |
 | Art. 17(3) — exceptions to erasure | Legal hold blocks erasure of held data (our reading: Art. 17(3)(e), legal claims). The audit log and the access log keep the erased user's `sub` (our reading: Art. 17(3)(b) and (e), records kept for a legal obligation or legal claims) | Record which exceptions the host relies on and for which data; use an opaque `sub`, so the retained audit id identifies no one once the host deletes its identity row; use the emergency path only with a reason code and a documented basis |
 | Art. 18, Art. 21 and Art. 22 — restriction, objection, automated decisions | *(no dotwire mechanism)* — dotwire makes no decisions about people and does no profiling | Operate restriction, objection and automated-decision processes in the host application; see "Host responsibilities" |
 | Art. 20 — data portability | DSAR export as JSON (decrypted messages, memberships, roles, audit references, access-log rows) | Deliver the export to the data subject through the host's own channel |
 | Art. 25 — data protection by design and by default | AES-256-GCM at-rest encryption on by default | Keep encryption enabled; document the design choice in the host's own DPIA/records |
 | Art. 30 — records of processing activities | Hash-chained audit log as an input to the host's processing-activity records | Compile and maintain the actual Art. 30 record; the audit log is a source, not the record itself |
-| Art. 32 — security of processing | AES-256-GCM at-rest encryption + TLS in transit + hash-chain integrity | Perform the host's own risk assessment and select organizational measures beyond dotwire's boundary |
+| Art. 32 — security of processing | AES-256-GCM at-rest encryption + post-quantum hybrid TLS in transit + hash-chain integrity + hash-based token signatures | Perform the host's own risk assessment and select organizational measures beyond dotwire's boundary |
 
 ### CCPA
 
@@ -210,7 +260,7 @@ and its Ordinance. Confirm it with counsel.
 | Art. 32 and Art. 6(4) — deletion, destruction when no longer needed | Redaction and account erasure (`anonymize` or `delete`), configurable retention for content and metadata. Legal holds and keep periods are respected, and a blocked erasure finishes by itself when they end | Set a retention period, because the default is unlimited. Delete the identity in the host's user table; choose `delete` for DMs and small rooms; review identifying free text |
 | Art. 32 — correction and objection | *(no dotwire mechanism)* — messages cannot be edited. An objection is applied through memberships, redaction or erasure | Decide on and apply corrections and objections in the host application (see "Host responsibilities") |
 | Art. 7 — data protection by design and by default | AES-256-GCM at-rest encryption on by default; ids-only audit events | Choose a retention period and keep encryption on. Unlimited retention is dotwire's default and is not a by-default choice for a Swiss deployment; record the decision |
-| Art. 8 — data security | AES-256-GCM at-rest encryption, TLS in transit, hash-chained audit log, role and membership pipeline | Perform the host's own risk assessment; terminate TLS; custody the keys |
+| Art. 8 — data security | AES-256-GCM at-rest encryption, post-quantum hybrid TLS terminated by dotwire, hash-chained audit log, role and membership pipeline | Perform the host's own risk assessment; issue and renew certificates; custody the keys |
 | Ordinance on logging (our reading: needed when sensitive data is processed on a large scale or the risk is high, and measures alone do not protect it) | Opt-in access log of member live windows and history reads, with `RetentionDays` | Turn the access log on for such deployments and set `RetentionDays` to at least `365` (our reading of the one-year minimum). The log shares the database with the data it describes, so export it to separate storage if the Ordinance applies |
 | Art. 24 — notification of a breach to the FDPIC | *(no dotwire mechanism)*. `GET /audit/verify` and the metrics help detect a breach | Run the incident process. Report a breach likely to cause high risk to the FDPIC as soon as possible, and inform the people affected where required |
 | Art. 16 and Art. 17 — disclosure abroad | *(no dotwire mechanism)* — dotwire sends data only to the URLs the host configures (webhooks, the OTLP endpoint) | Check that each destination abroad has an adequate level of protection or a safeguard, and record it |
@@ -230,7 +280,7 @@ Our reading of Brazil's Lei Geral de Proteção de Dados (Law 13.709/2018). Conf
 | Art. 18 V — portability | DSAR export as JSON | Deliver the export through the host's own channel |
 | Art. 18 §6 — tell recipients about deletion, anonymization, blocking or correction | Erasure-notice webhook for each redaction and each erasure pass, listing the affected `(roomId, seq)` pairs | Forward the notices to every recipient and deduplicate. Notify recipients of blocks and corrections yourself, because dotwire sends no notice for them |
 | Art. 18 VII — information on who the data was shared with | *(no dotwire mechanism)* | Keep the list of recipients, including whatever runs behind the webhook URLs |
-| Art. 46 and Art. 47 — security | AES-256-GCM at-rest encryption, TLS in transit, hash-chained audit log, role and membership pipeline | Perform the host's own risk assessment; terminate TLS; custody the keys |
+| Art. 46 and Art. 47 — security | AES-256-GCM at-rest encryption, post-quantum hybrid TLS terminated by dotwire, hash-chained audit log, role and membership pipeline | Perform the host's own risk assessment; issue and renew certificates; custody the keys |
 | Art. 48 — notification of a security incident to the ANPD and the people affected | *(no dotwire mechanism)*. `GET /audit/verify` and the metrics help detect an incident | Run the incident process. Our reading is that ANPD Resolution 15/2024 sets a deadline of three business days for relevant incidents; confirm the current rule |
 | Art. 20 — review of automated decisions | *(no dotwire mechanism)* — dotwire makes no decisions about people | Operate and explain any automated decision the host builds on chat content (for example moderation) |
 | Art. 33 — international transfer | *(no dotwire mechanism)* — dotwire sends data only to the URLs the host configures | Check each destination abroad against the legal grounds for transfer, and record it |
@@ -242,8 +292,8 @@ Our reading of Brazil's Lei Geral de Proteção de Dados (Law 13.709/2018). Conf
 | dotwire provides | Host must do |
 |---|---|
 | AES-256-GCM at-rest encryption, on by default, both stores | Custody and back up the encryption key (external secret in production; dotwire won't start without one) |
-| TLS-capable transport | Terminate TLS and manage certificates |
-| Hash-chained, append-only audit log with self-logged audit access | Custody and rotate the host's RS256 JWT private key; set the token TTL policy |
+| TLS 1.3 with `X25519MLKEM768` only, terminated by dotwire, with a production guard for Postgres, NATS and webhooks | Issue, custody and renew certificates (ECDSA P-384 recommended); keep proxies TCP passthrough; run Postgres 18+ with `ssl_groups` and NATS with `curve_preferences` |
+| Hash-chained, append-only audit log with self-logged audit access | Custody and rotate the host's SLH-DSA JWT private key and the webhook secret; cache tokens; set the token TTL policy (15 minutes or less recommended) |
 | Role cross-check + membership authorization pipeline | Grant and revoke roles/memberships correctly via the admin API; keep `user_roles` and `room_members` accurate |
 | Redact/delete message API (GDPR Art. 17 mechanism) | Choose and enforce retention policy (content and metadata) for both Postgres and JetStream |
 | DSAR export endpoint (GDPR Art. 15 mechanism) | Operate the org-level compliance program: policies, security training, DPAs, BAAs, DPIAs, consent management |

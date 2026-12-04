@@ -9,6 +9,7 @@ export type ConnectionState =
 
 export interface DotwireClientOptions {
   baseUrl: string;
+  realtimeUrl?: string;
   /** GET, `credentials: 'include'`, expects `{ token }`. One of this or `getAccessToken` is required. */
   tokenUrl?: string;
   /** Escape hatch: caller owns caching/refresh. One of this or `tokenUrl` is required. */
@@ -17,7 +18,7 @@ export interface DotwireClientOptions {
   tokenRefreshMarginMs?: number;
   /** POST `{roomId, content}` with `credentials: 'include'`, no bearer header; a host route. */
   sendUrl?: string;
-  /** Default false. Sends over the SignalR hub when connected and subscribed; needs `Dotwire:HubSend:Enabled` on the server, else falls back to REST. Ignored when `sendUrl` is set. */
+  /** Default true. Sends over the SignalR hub when connected and subscribed; needs `Dotwire:HubSend:Enabled` on the server, else falls back to REST. Ignored when `sendUrl` is set. */
   hubSend?: boolean;
   /** Default `/hub/rooms`. */
   hubPath?: string;

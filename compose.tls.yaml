@@ -1,0 +1,51 @@
+services:
+  certs:
+    image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+    entrypoint: ["sh", "-c", "apk add --no-cache -q openssl && sh /tls/certs.sh \"$$@\"", "certs"]
+    command: ["dotwire:1654:DNS:dotwire,DNS:localhost", "postgres:70:DNS:postgres", "nats:1000:DNS:nats"]
+    volumes:
+      - certs:/certs
+      - ./tls:/tls:ro
+
+  dotwire:
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+    ports: !override
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - certs:/certs:ro
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: "http://127.0.0.1:8080;https://+:8443"
+      Kestrel__Endpoints__Http__Url: "http://127.0.0.1:8080"
+      Kestrel__Endpoints__Https__Url: "https://+:8443"
+      Kestrel__Endpoints__Https__Certificate__Path: /certs/dotwire.pem
+      Kestrel__Endpoints__Https__Certificate__KeyPath: /certs/dotwire.key
+      ConnectionStrings__PostgresMigrator: "Host=postgres;Port=5432;Database=dotwire;Username=dotwire;Password=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env};SslMode=VerifyFull;Root Certificate=/certs/ca.pem"
+      ConnectionStrings__PostgresWrite: "Host=postgres;Port=5432;Database=dotwire;Username=dotwire_app;Password=${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env};SslMode=VerifyFull;Root Certificate=/certs/ca.pem"
+      ConnectionStrings__PostgresRead: "Host=postgres;Port=5432;Database=dotwire;Username=dotwire_app;Password=${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env};Pooling=true;Minimum Pool Size=20;Maximum Pool Size=100;SslMode=VerifyFull;Root Certificate=/certs/ca.pem"
+      Nats__Url: "tls://nats:4222"
+      Nats__TlsCaFile: /certs/ca.pem
+
+  postgres:
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "work_mem=16MB", "-c", "max_connections=200",
+              "-c", "ssl=on", "-c", "ssl_cert_file=/certs/postgres.pem", "-c", "ssl_key_file=/certs/postgres.key",
+              "-c", "ssl_min_protocol_version=TLSv1.3", "-c", "ssl_groups=X25519MLKEM768"]
+    volumes:
+      - certs:/certs:ro
+
+  nats:
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+    command: ["-c", "/tls/nats.conf"]
+    volumes:
+      - certs:/certs:ro
+      - ./tls:/tls:ro
+
+volumes:
+  certs:

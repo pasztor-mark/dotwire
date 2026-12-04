@@ -145,7 +145,10 @@ public class RoomAccessFilterLookupTests(WebApplicationFactory<Program> factory)
         var store = new FakeAccessStore();
         Seed(store);
         var app = OfflineApp.Create(factory, store, b =>
-            b.UseSetting("Dotwire:Webhooks:Presend:Url", "http://127.0.0.1:1/presend"));
+        {
+            b.UseSetting("Dotwire:Webhooks:Presend:Url", "http://127.0.0.1:1/presend");
+            b.UseSetting("Dotwire:Webhooks:Secret", TestWebhooks.Secret);
+        });
         using var capture = new MetricCapture(app.Services.GetRequiredService<IMeterFactory>());
         var response = await Client(app).PostAsJsonAsync($"/rooms/{Room}/messages", new { content = "hi" }, Ct);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);

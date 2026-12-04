@@ -9,7 +9,7 @@ public class DotwireHostOptions
     public const string DefaultAuditorUserId = "host-auditor";
 
     public required Uri BaseUrl { get; init; }
-
+    public Uri? RealtimeUrl { get; init; }
     public required string Issuer { get; init; }
     public string Audience { get; init; } = "dotwire";
     public required string KeyId { get; init; }
@@ -35,17 +35,12 @@ public class DotwireHostOptions
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(15);
 
     /// <summary>
-    /// When set, <see cref="DotwireHostClient.HandlePresendWebhookAsync"/> and
-    /// <see cref="DotwireHostClient.HandlePostSendWebhookAsync"/> verify the
-    /// <c>X-Dotwire-Signature</c> header (HMAC-SHA256 of the raw body) against this secret,
-    /// matching the server's <c>Dotwire:Webhooks:Secret</c>.
+    /// Base64 of at least 32 random bytes, the same value as the server's
+    /// <c>Dotwire:Webhooks:Secret</c>. Required by the webhook handlers, which open the sealed
+    /// envelope with it and seal the presend verdict back.
     /// </summary>
     public string? WebhookSecret { get; init; }
-
-    public bool AllowUnsignedWebhooks { get; init; }
-
-    public bool AllowLegacyWebhookSignatures { get; init; }
-
+    
     public TimeSpan WebhookTimestampTolerance { get; init; } = TimeSpan.FromMinutes(5);
 
     public int MaxWebhookBodyBytes { get; init; } = 1024 * 1024;

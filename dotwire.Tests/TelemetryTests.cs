@@ -71,6 +71,28 @@ public class TelemetryTests(WebApplicationFactory<Program> factory) : IClassFixt
     }
 
     [Fact]
+    public async Task Tracing_HubRequest_ExportsNoAccessToken()
+    {
+        var exported = new List<Activity>();
+        using var provider = Sdk.CreateTracerProviderBuilder().AddDotwireSources().AddInMemoryExporter(exported).Build();
+        var app = OfflineApp.Create(factory);
+        var traceId = ActivityTraceId.CreateRandom();
+        var token = TestTokens.Mint("u1");
+        var fragment = token.Split('.')[2][..64];
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/hub/rooms?access_token={token}");
+        request.Headers.Add("traceparent", $"00-{traceId}-{ActivitySpanId.CreateRandom()}-01");
+        await app.CreateClient().SendAsync(request, Ct);
+        bool Mine(Activity a) => a.TraceId == traceId && a.Source.Name == "Microsoft.AspNetCore";
+        for (var i = 0; i < 100 && !exported.ToArray().Any(Mine); i++)
+            await Task.Delay(20, Ct);
+
+        var span = Assert.Single(exported.ToArray(), Mine);
+        Assert.DoesNotContain(fragment, span.DisplayName);
+        foreach (var tag in span.TagObjects)
+            Assert.DoesNotContain(fragment, tag.Value?.ToString() ?? "");
+    }
+    [Fact]
     public void DataSources_ReportPoolName_NotConnectionString()
     {
         var host = "pool-name-probe-" + Guid.NewGuid().ToString("N");
@@ -105,10 +127,15 @@ public class TelemetryTests(WebApplicationFactory<Program> factory) : IClassFixt
         var root = Path.Combine(repo!.FullName, "dotwire");
         var offenders = Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories)
             .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") && !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"))
-            .SelectMany(f => File.ReadLines(f).Select((line, i) => (File: Path.GetFileName(f), Line: i + 1, Text: line)))
+            .SelectMany(f =>
+            {
+                var lines = File.ReadAllLines(f);
+                return lines.Select((line, i) => (File: Path.GetFileName(f), Line: i + 1, Text: line,
+                    Statement: string.Join(" ", lines.Skip(i).Take(3))));
+            })
             .Where(l => l.Text.Contains("new NpgsqlConnection(")
                 || l.Text.Contains("NpgsqlDataSource.Create(")
-                || (l.Text.Contains("new NpgsqlDataSourceBuilder(") && !l.Text.Contains("Name =")))
+                || (l.Text.Contains("new NpgsqlDataSourceBuilder(") && !l.Statement.Contains("Name =")))
             .Select(l => $"{l.File}:{l.Line}")
             .ToList();
 

@@ -2,19 +2,18 @@ export type DotwireRole = 'member' | 'auditor' | 'admin';
 
 export interface DotwireHostConfig {
   baseUrl: string;
+  realtimeUrl?: string;
   issuer: string;
   audience?: string;
   keyId: string;
   privateKeyPem: string;
   adminUserId?: string;
   auditorUserId?: string;
-  /** jose-style duration string (e.g. "15m"), passed straight through to `SignJWT#setExpirationTime`. */
+  /** Duration as a whole number plus s, m, h or d (e.g. "15m"). */
   defaultTokenTtl?: string;
   requestTimeoutMs?: number;
-  /** HMAC-SHA256 secret used to verify `X-Dotwire-Signature` on incoming webhook calls. */
+  /** b64 at least 32 random bytes, same value as Dotwire:Webhooks:Secret*/
   webhookSecret?: string;
-  allowUnsignedWebhooks?: boolean;
-  allowLegacyWebhookSignatures?: boolean;
   webhookToleranceSeconds?: number;
   maxWebhookBodyBytes?: number;
   roleCacheTtlMs?: number;
@@ -34,11 +33,13 @@ export interface DotwireHostConfig {
 export interface MintTokenOptions {
   role?: DotwireRole;
   displayName?: string;
-  /** jose-style duration string, e.g. "15m". Defaults to `config.defaultTokenTtl`. */
+  /** Whole number plus s, m, h or d, e.g. "15m". Defaults to `config.defaultTokenTtl`. */
   ttl?: string;
   actor?: string;
 }
-
+export interface WebhookHeaders {
+  timestamp?: string | null;
+}
 export interface PresendContext {
   roomId: string;
   content: string;
@@ -68,11 +69,6 @@ export interface PostSendContext {
   time: string;
   content: string;
   senderUserId: string;
-}
-
-export interface WebhookSignatureHeaders {
-  timestamp?: string | null;
-  signatureV2?: string | null;
 }
 
 export interface SendAsUserOptions {
@@ -292,7 +288,8 @@ export interface ClientSendResult {
 /** Result of the two webhook handlers' body-based variants. */
 export interface WebhookResult {
   status: number;
-  body: { allow: boolean; content?: string; reason?: string } | { error: string } | Record<string, never>;
+  contentType: string;
+  body: Uint8Array;
 }
 
 export interface ComplianceSettings {

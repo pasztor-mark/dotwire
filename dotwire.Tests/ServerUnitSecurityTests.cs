@@ -84,53 +84,59 @@ public class ServerUnitSecurityTests
     {
         Assert.Equal(expected, TokenRules.AcceptsQueryToken(method, new PathString(path)));
     }
-
     [Theory]
-    [InlineData("https://hooks.example/presend", false, false)]
-    [InlineData("http://localhost:9000/presend", false, false)]
-    [InlineData("http://127.0.0.1:9000/presend", false, false)]
-    [InlineData("http://hooks.example/presend", false, true)]
-    [InlineData("http://hooks.example/presend", true, false)]
-    [InlineData("file:///etc/passwd", true, true)]
-    public void WebhookUrls_MustBeHttpsUnlessLoopbackOrOverridden(string url, bool allowInsecure, bool throws)
+    [InlineData("https://hooks.example/presend", false, true, false)]
+    [InlineData("http://localhost:9000/presend", false, true, false)]
+    [InlineData("http://127.0.0.1:9000/presend", false, true, false)]
+    [InlineData("http://hooks.example/presend", false, true, true)]
+    [InlineData("http://hooks.example/presend", true, true, false)]
+    [InlineData("file:///etc/passwd", true, true, true)]
+    [InlineData("https://hooks.example/presend", false, false, false)]
+    [InlineData("http://localhost:9000/presend", false, false, true)]
+    [InlineData("http://hooks.example/presend", true, false, true)]
+    public void WebhookUrls_MustBeHttps_LoopbackAndOverrideOnlyInDevelopment(
+        string url, bool allowInsecure, bool isDevelopment, bool throws)
     {
-        var options = new WebhooksOptions { AllowInsecureUrls = allowInsecure };
+        var options = new WebhooksOptions { AllowInsecureUrls = allowInsecure, Secret = TestWebhooks.Secret };
         options.PostSend.Url = url;
 
-        var exception = Record.Exception(() => WebhookUrlRules.Validate(options));
+        var exception = Record.Exception(() => WebhookUrlRules.Validate(options, isDevelopment));
 
         Assert.Equal(throws, exception is InvalidOperationException);
     }
 
-    [Fact]
-    public void WebhookSignature_CoversTimestampAndBody()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("s3cret")]
+    [InlineData("AAAA")]
+    public void WebhookSecret_MustBeBase64Of32Bytes_WhenAWebhookIsConfigured(string? secret)
     {
-        var body = "{\"a\":1}"u8.ToArray();
-        using var request = new HttpRequestMessage(HttpMethod.Post, "https://hooks.example");
+        var options = new WebhooksOptions { Secret = secret };
+        options.PostSend.Url = "https://hooks.example/postsend";
+
+        var ex = Assert.Throws<InvalidOperationException>(() => WebhookUrlRules.Validate(options, isDevelopment: true));
+
+        Assert.Contains("Dotwire:Webhooks:Secret", ex.Message);
+    }
+    [Fact]
+    public async Task SealedRequest_CarriesEventAndTimestamp_AndOpensOnlyWithThem()
+    {
+        var secret = RandomNumberGenerator.GetBytes(32);
         var now = DateTimeOffset.FromUnixTimeSeconds(1_800_000_123);
+        using var request = PresendWebhookClient.BuildSealedRequest(
+            "https://hooks.example", "postsend", """{"content":"secret words"}"""u8, secret, now, out var salt, out var timestamp);
 
-        PresendWebhookClient.SignIfConfigured(request, body, "s3cret", now);
+        var envelope = await request.Content!.ReadAsByteArrayAsync(TestContext.Current.CancellationToken);
 
-        var timestamp = request.Headers.GetValues(PresendWebhookClient.TimestampHeader).Single();
-        var v2 = request.Headers.GetValues(PresendWebhookClient.SignatureV2Header).Single();
-        var legacy = request.Headers.GetValues(PresendWebhookClient.SignatureHeader).Single();
-        var key = Encoding.UTF8.GetBytes("s3cret");
-
-        Assert.Equal("1800000123", timestamp);
-        Assert.Equal($"sha256={Convert.ToHexStringLower(HMACSHA256.HashData(key, "1800000123.{\"a\":1}"u8.ToArray()))}", v2);
-        Assert.Equal($"sha256={Convert.ToHexStringLower(HMACSHA256.HashData(key, body))}", legacy);
+        Assert.Equal("postsend", request.Headers.GetValues("X-Dotwire-Event").Single());
+        Assert.Equal("1800000123", request.Headers.GetValues("X-Dotwire-Timestamp").Single());
+        Assert.Equal("application/octet-stream", request.Content.Headers.ContentType!.MediaType);
+        Assert.False(request.Headers.Contains("X-Dotwire-Signature-V2"));
+        Assert.Equal(salt, WebhookEnvelope.SaltOf(envelope));
+        Assert.DoesNotContain("secret words", Encoding.UTF8.GetString(envelope));
+        Assert.NotNull(WebhookEnvelope.OpenRequest(secret, "postsend", timestamp, envelope));
+        Assert.Null(WebhookEnvelope.OpenRequest(secret, "presend", timestamp, envelope));
     }
-
-    [Fact]
-    public void WebhookSignature_IsOmittedWithoutSecret()
-    {
-        using var request = new HttpRequestMessage(HttpMethod.Post, "https://hooks.example");
-
-        PresendWebhookClient.SignIfConfigured(request, [1], null, DateTimeOffset.UtcNow);
-
-        Assert.Empty(request.Headers);
-    }
-
     [Fact]
     public void PostSendQueue_IsBoundedByBytes()
     {
@@ -154,12 +160,12 @@ public class ServerUnitSecurityTests
     [InlineData("", 500, PresendFailPolicy.Open, "failed_open")]
     public async Task Presend_RecordsOutcome(string json, int status, PresendFailPolicy policy, string outcome)
     {
-        var options = new WebhooksOptions();
+        var options = new WebhooksOptions { Secret = TestWebhooks.Secret };
         options.Presend.Url = "https://hooks.example/presend";
         options.Presend.FailPolicy = policy;
         var (metrics, scope) = TestMetrics.Create();
         using var capture = new MetricCapture(scope);
-        var factory = new ScriptedHttp(() => new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent(json) });
+        var factory = new ScriptedHttp(request => SealedReply(request, status, json));
         var client = new PresendWebhookClient(factory, Options.Create(options), NullLogger<PresendWebhookClient>.Instance, metrics);
 
         await client.EvaluateAsync(Guid.NewGuid(), "u1", "original", DateTimeOffset.UtcNow, "member", CancellationToken.None);
@@ -216,12 +222,12 @@ public class ServerUnitSecurityTests
     [Fact]
     public async Task Postsend_MaxAttempts_RecordsDrop()
     {
-        var options = new WebhooksOptions();
+        var options = new WebhooksOptions { Secret = TestWebhooks.Secret };
         options.PostSend.Url = "https://hooks.example/postsend";
         options.PostSend.MaxAttempts = 1;
         var (metrics, scope) = TestMetrics.Create();
         using var capture = new MetricCapture(scope);
-        var factory = new ScriptedHttp(() => new HttpResponseMessage(HttpStatusCode.InternalServerError));
+        var factory = new ScriptedHttp(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)));
         var service = new PostSendWebhookService(factory, Options.Create(options), NullLogger<PostSendWebhookService>.Instance, metrics);
         var request = new PostSendWebhookRequest(Guid.NewGuid(), 1, "u1", "content", DateTimeOffset.UtcNow, "member");
 
@@ -240,15 +246,25 @@ public class ServerUnitSecurityTests
         public HttpClient CreateClient(string name) => throw new NotSupportedException();
     }
 
-    private sealed class ScriptedHttp(Func<HttpResponseMessage> respond) : IHttpClientFactory
+    private sealed class ScriptedHttp(Func<HttpRequestMessage, Task<HttpResponseMessage>> respond) : IHttpClientFactory
     {
         public HttpClient CreateClient(string name) => new(new ScriptedHandler(respond));
     }
 
-    private sealed class ScriptedHandler(Func<HttpResponseMessage> respond) : HttpMessageHandler
+    private sealed class ScriptedHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> respond) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(respond());
+            respond(request);
+    }
+
+    private static async Task<HttpResponseMessage> SealedReply(HttpRequestMessage request, int status, string json)
+    {
+        var envelope = await request.Content!.ReadAsByteArrayAsync();
+        var timestamp = long.Parse(request.Headers.GetValues(PresendWebhookClient.TimestampHeader).Single());
+        var body = json.Length == 0
+            ? []
+            : WebhookEnvelope.SealReply(TestWebhooks.SecretBytes, timestamp, WebhookEnvelope.SaltOf(envelope), Encoding.UTF8.GetBytes(json));
+        return new HttpResponseMessage((HttpStatusCode)status) { Content = new ByteArrayContent(body) };
     }
 
     [Fact]
@@ -409,5 +425,40 @@ public class ServerUnitSecurityTests
         Assert.Equal("orig", content);
         Assert.Null(okError);
         Assert.Equal("short", okContent);
+    }
+    private static PresendWebhookClient Presend(IHttpClientFactory http, DotwireMetrics metrics)
+    {
+        var options = new WebhooksOptions { Secret = TestWebhooks.Secret };
+        options.Presend.Url = "https://hooks.example/presend";
+        return new PresendWebhookClient(http, Options.Create(options), NullLogger<PresendWebhookClient>.Instance, metrics);
+    }
+
+    [Fact]
+    public async Task Presend_ReplySealedForAnotherRequest_IsUnavailable()
+    {
+        var recorded = RandomNumberGenerator.GetBytes(32);
+        var http = new ScriptedHttp(request =>
+        {
+            var timestamp = long.Parse(request.Headers.GetValues(PresendWebhookClient.TimestampHeader).Single());
+            var reply = WebhookEnvelope.SealReply(TestWebhooks.SecretBytes, timestamp, recorded, """{"allow":true}"""u8);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(reply) });
+        });
+
+        var verdict = await Presend(http, TestMetrics.Create().Metrics)
+            .EvaluateAsync(Guid.NewGuid(), "u1", "hi", DateTimeOffset.UtcNow, "member", CancellationToken.None);
+
+        Assert.Equal(PresendOutcome.Unavailable, verdict.Outcome);
+    }
+
+    [Fact]
+    public async Task Presend_PlaintextReply_IsUnavailable()
+    {
+        var http = new ScriptedHttp(_ => Task.FromResult(
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"allow":true}""") }));
+
+        var verdict = await Presend(http, TestMetrics.Create().Metrics)
+            .EvaluateAsync(Guid.NewGuid(), "u1", "hi", DateTimeOffset.UtcNow, "member", CancellationToken.None);
+
+        Assert.Equal(PresendOutcome.Unavailable, verdict.Outcome);
     }
 }

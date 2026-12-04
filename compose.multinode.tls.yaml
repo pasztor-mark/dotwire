@@ -1,0 +1,121 @@
+x-dotwire-tls: &dotwire-tls
+  ASPNETCORE_ENVIRONMENT: Production
+  ASPNETCORE_URLS: "http://127.0.0.1:8080;https://+:8443"
+  Kestrel__Endpoints__Http__Url: "http://127.0.0.1:8080"
+  Kestrel__Endpoints__Https__Url: "https://+:8443"
+  ConnectionStrings__PostgresWrite: "Host=postgres-primary;Port=5432;Database=dotwire;Username=dotwire_app;Password=${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env};Pooling=true;Minimum Pool Size=10;Maximum Pool Size=50;SslMode=VerifyFull;Root Certificate=/certs/ca.pem"
+  Nats__Url: "tls://${NATS_USER}:${NATS_PASSWORD}@nats-1:4222,tls://${NATS_USER}:${NATS_PASSWORD}@nats-2:4222,tls://${NATS_USER}:${NATS_PASSWORD}@nats-3:4222"
+  Nats__TlsCaFile: /certs/ca.pem
+
+x-gateway-tls: &gateway-tls
+  <<: *dotwire-tls
+  Kestrel__Endpoints__Https__Certificate__Path: /certs/gateway.pem
+  Kestrel__Endpoints__Https__Certificate__KeyPath: /certs/gateway.key
+  ConnectionStrings__PostgresRead: "Host=postgres-replica;Port=5432;Database=dotwire;Username=dotwire_app;Password=${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env};Pooling=true;Minimum Pool Size=20;Maximum Pool Size=100;SslMode=VerifyFull;Root Certificate=/certs/ca.pem"
+
+x-certs: &certs
+  depends_on:
+    certs:
+      condition: service_completed_successfully
+
+services:
+  certs:
+    image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+    entrypoint: ["sh", "-c", "apk add --no-cache -q openssl && sh /tls/certs.sh \"$$@\"", "certs"]
+    command:
+      - "gateway:1654:DNS:rt.dotwire.localhost,DNS:dotwire-gateway-1,DNS:dotwire-gateway-2"
+      - "api:1654:DNS:api.dotwire.localhost,DNS:dotwire-api-1"
+      - "postgres:70:DNS:postgres-primary,DNS:postgres-replica"
+      - "nats:0:DNS:nats-1,DNS:nats-2,DNS:nats-3"
+    volumes:
+      - certs:/certs
+      - ./tls:/tls:ro
+
+  lb:
+    <<: *certs
+    ports: !override
+      - "127.0.0.1:8443:8443"
+      - "127.0.0.1:8404:8404"
+    volumes:
+      - ./haproxy.tls.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - certs:/certs:ro
+
+  dotwire-gateway-1:
+    <<: *certs
+    volumes: ["certs:/certs:ro"]
+    environment: *gateway-tls
+
+  dotwire-gateway-2:
+    <<: *certs
+    volumes: ["certs:/certs:ro"]
+    environment: *gateway-tls
+
+  dotwire-api-1:
+    <<: *certs
+    volumes: ["certs:/certs:ro"]
+    environment:
+      <<: *dotwire-tls
+      Kestrel__Endpoints__Https__Certificate__Path: /certs/api.pem
+      Kestrel__Endpoints__Https__Certificate__KeyPath: /certs/api.key
+      ConnectionStrings__PostgresMigrator: "Host=postgres-primary;Port=5432;Database=dotwire;Username=dotwire;Password=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env};SslMode=VerifyFull;Root Certificate=/certs/ca.pem"
+      ConnectionStrings__PostgresRead: "Host=postgres-replica;Port=5432;Database=dotwire;Username=dotwire_app;Password=${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env};Pooling=true;Minimum Pool Size=10;Maximum Pool Size=50;SslMode=VerifyFull;Root Certificate=/certs/ca.pem"
+
+  nats-1: &nats-tls
+    <<: *certs
+    command: ["-c", "/tls/nats-cluster.conf"]
+    environment:
+      NATS_NAME: nats-1
+      NATS_USER: "${NATS_USER:?set NATS_USER in .env}"
+      NATS_PASSWORD: "${NATS_PASSWORD:?set NATS_PASSWORD in .env}"
+    volumes:
+      - certs:/certs:ro
+      - ./tls:/tls:ro
+
+  nats-2:
+    <<: *nats-tls
+    environment:
+      NATS_NAME: nats-2
+      NATS_USER: "${NATS_USER}"
+      NATS_PASSWORD: "${NATS_PASSWORD}"
+
+  nats-3:
+    <<: *nats-tls
+    environment:
+      NATS_NAME: nats-3
+      NATS_USER: "${NATS_USER}"
+      NATS_PASSWORD: "${NATS_PASSWORD}"
+
+  postgres-primary:
+    <<: *certs
+    volumes: ["certs:/certs:ro"]
+    command: >
+      bash -c "
+        docker-entrypoint.sh postgres -c shared_buffers=256MB -c work_mem=16MB -c maintenance_work_mem=64MB -c max_connections=200 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 -c synchronous_commit=off -c ssl=on -c ssl_cert_file=/certs/postgres.pem -c ssl_key_file=/certs/postgres.key -c ssl_min_protocol_version=TLSv1.3 -c ssl_groups=X25519MLKEM768 &
+        PID=$$!
+        until pg_isready -U dotwire -d dotwire -h 127.0.0.1; do sleep 0.5; done
+        psql -U dotwire -d dotwire -h 127.0.0.1 -tAc \"SELECT 1 FROM pg_roles WHERE rolname = 'replicator'\" | grep -q 1 ||
+          psql -U dotwire -d dotwire -h 127.0.0.1 -c \"CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '$$POSTGRES_REPLICATION_PASSWORD'\"
+        if ! grep -q 'host replication replicator samenet scram-sha-256' $$PGDATA/pg_hba.conf; then
+          sed -i '/^host replication all all/d' $$PGDATA/pg_hba.conf
+          echo 'host replication replicator samenet scram-sha-256' >> $$PGDATA/pg_hba.conf
+          psql -U dotwire -d dotwire -h 127.0.0.1 -c 'SELECT pg_reload_conf();'
+        fi
+        wait $$PID
+      "
+
+  postgres-replica:
+    <<: *certs
+    volumes: ["certs:/certs:ro"]
+    command: >
+      bash -c "
+        rm -rf $$PGDATA &&
+        until pg_basebackup -d 'host=postgres-primary user=replicator sslmode=verify-full sslrootcert=/certs/ca.pem' -D $$PGDATA -vP -w -R; do
+          sleep 1
+        done &&
+        chown -R postgres:postgres /var/lib/postgresql &&
+        chmod 700 $$PGDATA &&
+        exec gosu postgres postgres -c shared_buffers=256MB -c work_mem=16MB -c max_connections=200 -c hot_standby=on -c ssl=on -c ssl_cert_file=/certs/postgres.pem -c ssl_key_file=/certs/postgres.key -c ssl_min_protocol_version=TLSv1.3 -c ssl_groups=X25519MLKEM768
+      "
+
+volumes:
+  certs:

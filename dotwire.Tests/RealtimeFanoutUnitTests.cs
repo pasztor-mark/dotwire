@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading.Channels;
 using Dotwire.Api;
+using Dotwire.Auth;
 using Dotwire.Configuration;
 using Dotwire.Crypto;
 using Dotwire.Realtime;
@@ -81,7 +82,9 @@ public class RealtimeFanoutUnitTests
             null!,
             Options.Create(new DotwireOptions()),
             TestMetrics.Create().Metrics,
-            AccessWindowTests.Disabled())
+            AccessWindowTests.Disabled(),
+            new RoomAccessCheck(new FakeAccessStore(), TestMetrics.Create().Metrics, null, null)
+            )
         {
             Context = new FakeCallerContext("conn-1", "user-1"),
         };
@@ -112,7 +115,9 @@ public class RealtimeFanoutUnitTests
             sendLimiter,
             Options.Create(new DotwireOptions { HubSend = new HubSendOptions { Enabled = true } }),
             metrics,
-            AccessWindowTests.Disabled())
+            AccessWindowTests.Disabled(),
+            new RoomAccessCheck(new FakeAccessStore(), metrics, null, null)
+            )
         {
             Context = new FakeCallerContext("conn-1", "user-1"),
         };

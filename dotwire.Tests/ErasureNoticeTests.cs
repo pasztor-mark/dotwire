@@ -55,7 +55,7 @@ public class ErasureNoticeTests
         var options = new WebhooksOptions();
         options.Erasure.Url = "http://example.com/erasure";
 
-        var ex = Assert.Throws<InvalidOperationException>(() => WebhookUrlRules.Validate(options));
+        var ex = Assert.Throws<InvalidOperationException>(() => WebhookUrlRules.Validate(options, false));
         Assert.Contains("Dotwire:Webhooks:Erasure:Url", ex.Message);
     }
 }

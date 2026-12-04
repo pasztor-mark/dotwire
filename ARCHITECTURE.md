@@ -82,25 +82,56 @@ each active only when its URL is configured (`Dotwire:Webhooks:Presend:Url` /
   full queue drops the newest item with a warning rather than blocking a send) and delivered with retries (`MaxAttempts`, default 3) and its own timeout
   (`TimeoutMs`, default 2000). It never blocks or affects the send path itself.
 
-When `Dotwire:Webhooks:Secret` is configured, both call-outs carry `X-Dotwire-Timestamp`
-(unix seconds), `X-Dotwire-Signature-V2: sha256=<hex HMAC-SHA256 of "<timestamp>.<raw body>">`
-and, for older hosts, the legacy `X-Dotwire-Signature: sha256=<hex HMAC-SHA256 of the raw
-body>`. The host SDKs verify the timestamped signature and reject calls more than five minutes
-old, so a captured webhook call cannot be replayed later; accepting the legacy body-only
-signature is an explicit opt-in (`AllowLegacyWebhookSignatures` / `allowLegacyWebhookSignatures`).
-The SDK handlers refuse to run without a secret unless `AllowUnsignedWebhooks` /
-`allowUnsignedWebhooks` is set, because an unsigned postsend handler wired to moderation lets
-anyone trigger redaction of real messages. Webhook URLs must be `https` (or a loopback host)
-unless `Dotwire:Webhooks:AllowInsecureUrls=true`; dotwire refuses to start otherwise, and logs
-a warning when URLs are configured without a secret. Presend responses are capped at 1 MiB and
-the SDK handlers cap incoming bodies at 1 MiB (`MaxWebhookBodyBytes` / `maxWebhookBodyBytes`). `IncludeAdminSends` (both hooks, default `false`) controls whether
-admin message injection (see AUTH.md, "Message injection is audited...") also runs through
-presend/postsend — off by default, since injected messages are already host-authored and
-audited by construction. Both host SDKs (`Dotwire.Host`, `@dotwire/host`) ship matching
-webhook-handler methods (`HandlePresendWebhookAsync`/`handlePresendWebhook`,
-`HandlePostSendWebhookAsync`/`handlePostSendWebhook`) that verify the signature and run the
-same `Presend`/`PostSend` delegates used for direct SDK sends, so one implementation covers
-both the "call dotwire directly" and "point dotwire's webhook at my host" integration shapes.
+**Sealed envelope (both directions).** Every webhook body dotwire sends (presend, postsend and
+erasure notices) is an AES-256-GCM envelope, never plaintext JSON and never a signature over
+plaintext:
+
+- Layout: `0x01 ‖ salt[32] ‖ ciphertext ‖ tag[16]` (the same layout as `MessageCipher` v1).
+- Key and nonce: `HKDF-SHA256(ikm = secret, salt, info = "dotwire/webhook/v1/request")`, read as a
+  32-byte AES key followed by a 12-byte nonce. A fresh random salt per request means a fresh key
+  and nonce per request.
+- Associated data: ASCII `dotwire-webhook-v1\n{event}\n{timestamp}`.
+- Headers: `X-Dotwire-Event` (`presend`, `postsend` or `erasure`), `X-Dotwire-Timestamp` (unix
+  seconds), `Content-Type: application/octet-stream`.
+- Plaintext: the same JSON bodies as before (`PresendWebhookRequest`, `PostSendWebhookRequest`,
+  `ErasureNotice`).
+
+The **presend reply** is sealed the same way, with `info = "dotwire/webhook/v1/reply"` and
+associated data `dotwire-webhook-v1-reply\n{request timestamp}\n{base64url(request salt)}`, status
+`200` and `application/octet-stream`. That binding ties each verdict to the request it answers, so
+a captured "allow" cannot be replayed against a later message. Anything else (a non-200 status,
+plain JSON, a reply sealed for another request, an unparseable verdict) counts as unavailable and
+goes through `Presend:FailPolicy`. Presend replies are capped at 1 MiB.
+
+`Dotwire:Webhooks:Secret` (and the SDKs' `WebhookSecret` / `webhookSecret`) is base64 of **at least
+32 random bytes** (`openssl rand -base64 32`), the same value on dotwire and the host. With any
+webhook URL set, a missing, invalid or short secret stops dotwire at startup; the SDK constructors
+throw on an invalid or short one, and their webhook handlers throw when none is set. The host
+handlers reject a timestamp more than 300 s off (`WebhookTimestampTolerance` /
+`webhookToleranceSeconds`) and cap bodies at 1 MiB (`MaxWebhookBodyBytes` /
+`maxWebhookBodyBytes`, `413`). A missing or stale timestamp and an envelope that doesn't open
+(wrong secret, wrong event, tampered bytes) all get the same bare `401` with body `{}`.
+Within those 300 s a whole postsend or erasure request can still be replayed, as before, so
+receivers dedupe on `(roomId, seq)` and handle erasure notices idempotently. Nothing on either
+side logs decrypted payloads, envelope bytes or the secret.
+
+The earlier HMAC headers (`X-Dotwire-Signature`, `X-Dotwire-Signature-V2`), unsigned webhooks and
+the legacy-signature options were removed in v0.7.0 (UPGRADING.md). A hand-written receiver must
+implement the envelope above; `packages/host/src/envelope.ts` is a short reference implementation.
+
+Outside Development, webhook URLs must be `https`, and dotwire refuses to start otherwise; in
+Development, `Dotwire:Webhooks:AllowInsecureUrls=true` or a loopback host also passes. Presend
+runs on the node that accepts the send, which with hub sends is a gateway, so **every node that
+accepts sends needs outbound access to the webhook URLs**. `IncludeAdminSends` (both hooks,
+default `false`) controls whether admin message injection (see AUTH.md, "Message injection is
+audited...") also runs through presend/postsend — off by default, since injected messages are
+already host-authored and audited by construction. Both host SDKs (`Dotwire.Host`,
+`@dotwire/host`) ship matching webhook-handler methods (`HandlePresendWebhookAsync`/
+`handlePresendWebhook`, `HandlePostSendWebhookAsync`/`handlePostSendWebhook`,
+`HandleErasureWebhookAsync`/`handleErasureWebhook`) that open the envelope, run the same
+`Presend`/`PostSend` delegates used for direct SDK sends, and seal the presend verdict, so one
+implementation covers both the "call dotwire directly" and "point dotwire's webhook at my host"
+integration shapes.
 
 ## Realtime and node roles
 
@@ -114,9 +145,28 @@ SignalR hubs are the **primary subscribe path**. The one alternative is the SSE 
 harnesses that rides the same NATS fanout. Sending does not require holding a socket at all: a **REST send
 endpoint exists regardless of SignalR**, specifically so host backends can inject system
 messages (bot replies, notifications, moderation actions) without maintaining a live
-connection just to publish. Members may also send over the hub when `Dotwire:HubSend:Enabled`
-(default off), authorized by their live subscription; Gateway nodes then publish to JetStream, and
-REST stays for hosts.
+connection just to publish. **Members send over the hub by default** (`Dotwire:HubSend:Enabled`
+and `@dotwire/client`'s `hubSend` both default to `true`), so the ~40 KB token crosses the wire
+once per connection rather than once per message. Each hub send needs a live subscription to the
+room and then runs the same role and membership check as a REST send (`RoomAccessCheck`, shared
+with `RoomAccessFilter`), so a demoted or removed user's next send is refused with `Forbidden`
+without waiting for the membership sweep. That costs a gateway one read-pool query per hub send;
+subscribe, typing and fanout stay free of per-message queries. Gateway nodes then publish to
+JetStream, and they run presend for hub sends, so they need outbound access to the webhook URLs.
+REST stays for hosts and as the client's fallback (not connected, not subscribed, or `sendUrl`
+set).
+
+**Multinode routing.** dotwire terminates TLS itself and proxies are TCP passthrough (see
+"Deployment posture"), so a proxy can no longer see request paths. Gateways and API nodes
+therefore get separate hostnames, and the proxy routes on the TLS SNI hostname: the reference
+`haproxy.tls.cfg` sends `rt.<domain>` to the gateways and `api.<domain>` to the API nodes, rejects
+an unknown SNI, and health-checks each node over TLS (`check-ssl`, `verify required` against the
+internal CA). Every node's certificate covers its own hostname. Clients point `realtimeUrl` at the
+gateway hostname in all three SDKs (`@dotwire/client` for the SignalR hub, `RealtimeUrl` /
+`realtimeUrl` in the host SDKs for the SSE stream); it falls back to `baseUrl`, so single-node
+deployments set nothing. The plain dev cluster (`compose.multinode.yaml` with `haproxy.cfg`)
+routes by port instead: `:8080` to the API node and `:8081` to the gateways
+(`realtimeUrl: http://localhost:8081`).
 
 Horizontal scaling of SignalR requires a backplane, and no official NATS backplane exists, so
 dotwire ships a custom backplane: a `HubLifetimeManager<T>` implemented over NATS core. It is
@@ -491,13 +541,69 @@ there is no excuse to relax them under schedule pressure.
   for the traffic this system targets.
 
 **Deployment posture (documented defaults, not code):**
-- **TLS is mandatory in production.** The bundled compose files and `haproxy.cfg` speak plain
-  HTTP on loopback-bound ports for local use only; terminate TLS in front of them (or add a
-  `bind ... ssl crt ...` line plus HSTS to HAProxy). Browsers cannot set headers on a WebSocket
-  upgrade, so the SignalR client sends its JWT as `?access_token=`; dotwire accepts a query token
-  only on `GET /hub/rooms` and `GET /rooms/{uuid}/events`, never when an `Authorization` header is
-  present, and the bundled HAProxy rejects `access_token` on every other path. Keep token TTLs
-  short and keep URL logging off (or scrubbed) at every proxy.
+- **dotwire terminates TLS itself, post-quantum hybrid only.** Every TLS connection dotwire
+  accepts or makes (clients, Postgres, NATS, webhooks) uses TLS 1.3 with the `X25519MLKEM768`
+  group and nothing else, enforced by `/etc/dotwire/pq-openssl.cnf`, which the image loads through
+  `OPENSSL_CONF`; Kestrel, Npgsql, NATS.Net and `HttpClient` all go through that one OpenSSL
+  configuration. A peer that can't negotiate the group is refused. A hybrid is acceptable even
+  though dotwire treats lattices as unproven: an attacker has to break both X25519 and ML-KEM-768,
+  and no hash-only key exchange exists to choose instead.
+  - **Client TLS:** Kestrel serves HTTPS from PEM files (ECDSA P-384 recommended). Configure the
+    certificate on the endpoint, which reloads it without a restart when the files change:
+
+    ```
+    Kestrel__Endpoints__Http__Url=http://127.0.0.1:8080
+    Kestrel__Endpoints__Https__Url=https://+:8443
+    Kestrel__Endpoints__Https__Certificate__Path=/certs/dotwire.pem
+    Kestrel__Endpoints__Https__Certificate__KeyPath=/certs/dotwire.key
+    ```
+
+    Once `Kestrel:Endpoints` is set, Kestrel ignores `ASPNETCORE_URLS`, so the loopback HTTP
+    endpoint must be declared too. `Kestrel__Certificates__Default__Path` / `__KeyPath` with
+    `ASPNETCORE_URLS` also works and passes the production guard, but loads the certificate once:
+    picking up a renewed certificate then needs a restart. The image defaults to
+    `ASPNETCORE_URLS=http://127.0.0.1:8080;https://+:8443`; the loopback HTTP port serves only the
+    Docker `--healthcheck` probe and is unreachable through port mappings.
+  - **Production guard.** In any environment other than `Development` (an unset
+    `ASPNETCORE_ENVIRONMENT` is Production), startup refuses unless the `PostgresRead`,
+    `PostgresWrite` and `PostgresMigrator` connection strings use `SslMode=VerifyFull` (a private
+    CA goes in `Root Certificate=`), every NATS URL is `tls://` (a private CA goes in
+    `Nats:TlsCaFile`), webhook URLs are `https`, at least one HTTPS endpoint has a certificate, and
+    plain HTTP is bound only to `127.0.0.1`, `[::1]` or `localhost`. Each refusal is logged at
+    `Critical` before the process exits.
+  - **No GSSAPI session encryption.** Every Postgres connection is built with
+    `GssEncryptionMode=Disable`, overriding the connection string and `PGGSSENCMODE`. Npgsql
+    otherwise prefers Kerberos encryption and, when it succeeds, skips TLS even with
+    `SslMode=VerifyFull`, which would bypass the `X25519MLKEM768` requirement. The image ships no
+    `libgssapi_krb5`; don't add it.
+  - **PostgreSQL 18+ is required**, with `ssl_groups = 'X25519MLKEM768'` in production; PostgreSQL
+    17 can't negotiate the group (tested). Managed Postgres that doesn't offer PostgreSQL 18 or
+    doesn't expose `ssl_groups` is unsupported. When the migrating node's startup handshake fails,
+    it logs `Postgres TLS handshake failed. dotwire requires PostgreSQL 18+ with
+    ssl_groups=X25519MLKEM768.` at `Critical`. A read
+    replica connects to the primary with `sslmode=verify-full` and the same `ssl_groups`.
+  - **NATS:** `tls { curve_preferences: ["X25519MLKEM768"] }` on the client port and on cluster
+    routes (`tls/nats.conf`, `tls/nats-cluster.conf`).
+  - **Proxies must be TCP passthrough.** A proxy that terminates TLS breaks the post-quantum
+    guarantee on the browser hop, and with 256s keys the ~40 KB token exceeds the URL limits of
+    L7 edges (Cloudflare's 16 KB, AWS ALB, nginx in `http` mode). With 128s keys (~11 KB) an L7 edge
+    whose URL limit is at least 16 KB works, but the edge sees plaintext and post-quantum TLS on
+    the browser side becomes the edge's responsibility (Cloudflare does reach origins over
+    `X25519MLKEM768`, so dotwire's enforcement still holds on the hop it terminates).
+  - **Dev compose stays plain.** `compose.yaml` and `compose.multinode.yaml` set
+    `ASPNETCORE_ENVIRONMENT: Development` and `ASPNETCORE_URLS: http://+:8080`, and publish plain
+    HTTP on loopback ports for local use only. The optional overlays `compose.tls.yaml` (single
+    node) and `compose.multinode.tls.yaml` (SNI routing, node certificates, NATS route TLS, replica
+    `verify-full`) run the production topology in `Production` mode with a local ECDSA P-384 CA
+    from `tls/certs.sh`. Client tooling must speak `X25519MLKEM768` too: macOS's system `curl`
+    (LibreSSL) can't connect, so use a curl built on OpenSSL 3.5+ (for example Homebrew's) or run
+    curl in a container.
+  - Browsers cannot set headers on a WebSocket upgrade, so the SignalR client sends its JWT as
+    `?access_token=`; dotwire accepts a query token only on `GET /hub/rooms` and
+    `GET /rooms/{uuid}/events`, never when an `Authorization` header is present. dotwire's own
+    traces never record it (`TraceScrubber` drops `url.query` and `url.full`, and the ASP.NET Core
+    instrumentation redacts query values). Keep token TTLs short and keep URL logging off (or
+    scrubbed) at anything else in the path.
 - **CORS is an allowlist.** Set `Cors:AllowedOrigins` to the host app's origins; with no list
   configured dotwire allows any origin but never sends `Access-Control-Allow-Credentials`
   (authentication is bearer-only). Set `AllowedHosts` to the real host names as well.
@@ -510,10 +616,9 @@ there is no excuse to relax them under schedule pressure.
   OS limits tuned away from their interactive-workload defaults.
 - **L4/TCP passthrough load-balancer guidance.** WHY: WebSockets-only with no sticky sessions
   permits a dumb TCP proxy, which minimizes per-connection proxy overhead compared to an L7
-  proxy terminating and inspecting every connection. The bundled `haproxy.cfg` runs in HTTP
-  mode only because it serves both node roles from one listener and routes by path (hub and
-  SSE to `gateway`, everything else to `api`); give each role its own listener or hostname
-  and a pure L4 proxy works.
+  proxy terminating and inspecting every connection. Both bundled HAProxy configs run in
+  `mode tcp`: `haproxy.cfg` (plain dev cluster) gives each role its own port, and
+  `haproxy.tls.cfg` routes on the SNI hostname (see "Realtime and node roles").
 
 **Expected effect:** these disciplines move the per-node ceiling from a naive ~50k toward
 roughly **100,000–200,000 concurrent connections per node** (PRODUCT.md's scale contract), and
@@ -618,7 +723,7 @@ community.
 
 These are dotwire's own symmetric at-rest keys, entirely distinct from the host's JWT signing
 keys: dotwire's **AES-256-GCM** at-rest encryption keys have nothing to do with the host's
-**RS256** JWT signing keys covered in AUTH.md — the two key systems must never be conflated,
+**SLH-DSA** JWT signing keys covered in AUTH.md — the two key systems must never be conflated,
 and AUTH.md presents them side by side precisely to prevent that confusion.
 
 **Performance note:** AES-GCM runs at gigabytes-per-second on modern hardware; encryption does
@@ -771,15 +876,16 @@ every batch. Messages still in the postsend queue when an erasure starts can rea
 webhook after it, and the completion notice covers them. Audit events keep their ids after erasure.
 
 **Erasure notices.** Notices are a durable feed to the host's own receivers, enabled by
-`Dotwire:Webhooks:Erasure:Url`. Unset means nothing is published. The URL follows the usual webhook rule,
-`https` or loopback unless `Dotwire:Webhooks:AllowInsecureUrls=true`. Startup warns when
+`Dotwire:Webhooks:Erasure:Url`. Unset means nothing is published. The URL follows the usual webhook rule:
+`https` outside Development. Startup warns when
 `Dotwire:Webhooks:PostSend:Url` is set without it, because the postsend receiver holds copies that it is
 never told to erase. When the URL is set, `JetStreamProvisioner` creates the `ERASURES` stream (subject
 `dotwire.erasures`, file storage, work-queue retention, `Nats:ErasureNoticesMaxAgeHours`) and the durable
 pull consumer `erasure-notifier`. The consumer uses explicit acks, an ack wait of at least 30 s and twice
 `Dotwire:Webhooks:Erasure:TimeoutMs`, unlimited deliveries, and backoff. `ErasureNotifierService` runs on
-`All` and `Api` nodes. It POSTs each notice signed the way postsend is signed (`X-Dotwire-Timestamp`,
-`X-Dotwire-Signature-V2` and the legacy header). It acks on `2xx` and naks with a delay otherwise. Several
+`All` and `Api` nodes. It POSTs each notice as a sealed envelope, the same way postsend is sealed
+(`X-Dotwire-Event: erasure`, `X-Dotwire-Timestamp`; see "Webhooks"). It acks on `2xx` and naks with a
+delay otherwise. Several
 nodes may pull from the one consumer, and each notice goes to one puller at a time.
 
 Delivery is at-least-once, so receivers must be idempotent. A notice older than `MaxAge` expires silently,

@@ -93,6 +93,7 @@ public sealed class ErasureWorkerComposeTests : IAsyncDisposable
             b.UseSetting("Dotwire:MembershipSweepSeconds", "1");
             b.UseSetting("Dotwire:Compliance:Erasure:RecheckMinutes", "1");
             b.UseSetting("Dotwire:Webhooks:Erasure:Url", _listener.Url);
+            b.UseSetting("Dotwire:Webhooks:Secret", TestWebhooks.Secret);
             configure?.Invoke(b);
         });
         _factories.Add(factory);

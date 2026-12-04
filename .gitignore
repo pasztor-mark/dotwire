@@ -21,3 +21,5 @@ dev-jwt.*
 # Local Codex configuration and agent room credentials
 .codex/
 .dotwire-agent-room
+
+keys

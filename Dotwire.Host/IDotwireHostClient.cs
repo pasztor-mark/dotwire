@@ -1,7 +1,7 @@
 namespace Dotwire.Host;
 
 /// <summary>
-/// Host-side SDK surface: mints RS256 tokens with the host's private key and talks to dotwire
+/// Host-side SDK surface: mints SLH-DSA tokens with the host's private key and talks to dotwire
 /// over HTTP. Every message reaches dotwire *through the host backend*, which is what makes
 /// the moderation hooks (<see cref="Presend"/>/<see cref="PostSend"/>) both cheap and complete.
 /// </summary>
@@ -63,18 +63,16 @@ public interface IDotwireHostClient
     Task<ClientSendResult> HandleClientSendAsync(Stream body, string senderUserId, CancellationToken ct = default);
 
     /// <summary>
-    /// Handles dotwire's presend webhook call-out: verifies the signature (if configured),
+    /// Handles dotwire's presend webhook call-out: opens the sealed envelope (401 on any failure),
     /// runs <see cref="Presend"/> (default-allow if unset), and returns the exact HTTP
     /// response to write back.
     /// </summary>
-    Task<WebhookResult> HandlePresendWebhookAsync(Stream body, string? signatureHeader, CancellationToken ct = default);
     Task<WebhookResult> HandlePresendWebhookAsync(Stream body, WebhookHeaders headers, CancellationToken ct = default);
 
     /// <summary>
-    /// Handles dotwire's postsend webhook call-out: verifies the signature (if configured),
+    /// Handles dotwire's postsend webhook call-out: opens the sealed envelope (401 on any failure),
     /// runs <see cref="PostSend"/>, and returns the exact HTTP response to write back.
     /// </summary>
-    Task<WebhookResult> HandlePostSendWebhookAsync(Stream body, string? signatureHeader, CancellationToken ct = default);
     Task<WebhookResult> HandlePostSendWebhookAsync(Stream body, WebhookHeaders headers, CancellationToken ct = default);
     Task<WebhookResult> HandleErasureWebhookAsync(Stream body, WebhookHeaders headers, CancellationToken ct = default);
 

@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { decodeSecret, openRequest, saltOf, sealReply } from './envelope.js';
 import { DotwireTokenSigner } from './signer.js';
 import { DotwireHostRoom } from './room.js';
 import { DotwireApiError, mapErrorKind, PresendRejectedError, PostSendError } from './errors.js';
@@ -39,8 +39,8 @@ import type {
   UserExport,
   UserRoleResponse,
   UserRoomsResponse,
-  WebhookResult,
-  WebhookSignatureHeaders
+  WebhookHeaders,
+  WebhookResult
 } from './types.js';
 
 const DEFAULT_ADMIN_USER_ID = 'host-admin';
@@ -49,7 +49,8 @@ const DEFAULT_AUDIENCE = 'dotwire';
 const DEFAULT_TOKEN_TTL = '15m';
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_ROLE_CACHE_TTL_MS = 300_000;
-
+const MAX_CACHED_MEMBER_TOKENS = 1024;
+const OCTET_STREAM = 'application/octet-stream';
 /** Re-mints a cached admin/auditor token when less than this much life remains. */
 const TOKEN_REFRESH_MARGIN_SECONDS = 60;
 const DEFAULT_WEBHOOK_TOLERANCE_SECONDS = 300;
@@ -77,10 +78,10 @@ export function seqPath(seq: number): string {
   return String(seq);
 }
 
-export async function readBoundedText(request: Request, maxBytes: number): Promise<string> {
+export async function readBoundedBytes(request: Request, maxBytes: number): Promise<Buffer> {
   const declared = Number(request.headers.get('content-length'));
   if (Number.isFinite(declared) && declared > maxBytes) throw new PayloadTooLargeError();
-  if (!request.body) return '';
+  if (!request.body) return Buffer.alloc(0);
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -98,7 +99,11 @@ export async function readBoundedText(request: Request, maxBytes: number): Promi
   } finally {
     reader.releaseLock();
   }
-  return Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
+}
+
+export async function readBoundedText(request: Request, maxBytes: number): Promise<string> {
+  return (await readBoundedBytes(request, maxBytes)).toString('utf8');
 }
 
 function jitter(ms: number): number {
@@ -108,6 +113,7 @@ function jitter(ms: number): number {
 interface RawFetchOptions {
   query?: Record<string, string | number | boolean | undefined>;
   body?: unknown;
+  baseUrl?: string;
   token?: string;
   extraHeaders?: Record<string, string>;
   signal?: AbortSignal;
@@ -120,19 +126,27 @@ class CachedToken {
   private readonly mint: () => Promise<string>;
   private token: string | undefined;
   private expiresAtSeconds = 0;
+  private pending: Promise<string> | undefined;
 
   constructor(mint: () => Promise<string>) {
     this.mint = mint;
   }
 
-  async get(): Promise<string> {
+  get(): Promise<string> {
     const now = Date.now() / 1000;
     if (this.token && this.expiresAtSeconds - now > TOKEN_REFRESH_MARGIN_SECONDS) {
-      return this.token;
+      return Promise.resolve(this.token);
     }
-    this.token = await this.mint();
-    this.expiresAtSeconds = decodeExpiry(this.token) ?? now + 900;
-    return this.token;
+    this.pending ??= this.mint()
+      .then((token) => {
+        this.token = token;
+        this.expiresAtSeconds = decodeExpiry(token) ?? now + 900;
+        return token;
+      })
+      .finally(() => {
+        this.pending = undefined;
+      });
+    return this.pending;
   }
 }
 
@@ -180,6 +194,7 @@ export class DotwireHostClient {
   private readonly config: DotwireHostConfig;
   private readonly signer: DotwireTokenSigner;
   private readonly baseUrl: string;
+  private readonly realtimeUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly requestTimeoutMs: number;
   private readonly adminUserId: string;
@@ -188,6 +203,8 @@ export class DotwireHostClient {
   private readonly roleCache: RoleCache;
   private readonly adminToken: CachedToken;
   private readonly auditorToken: CachedToken;
+  private readonly memberTokens = new Map<string, CachedToken>();
+  private readonly webhookSecret: Buffer | undefined;
 
   presend?: (ctx: PresendContext) => Promise<import('./types.js').PresendResult> | import('./types.js').PresendResult;
   postSend?: (ctx: PostSendContext) => Promise<void> | void;
@@ -200,6 +217,7 @@ export class DotwireHostClient {
       defaultTokenTtl: config.defaultTokenTtl ?? DEFAULT_TOKEN_TTL
     });
     this.baseUrl = config.baseUrl.replace(/\/$/, '');
+        this.realtimeUrl = (config.realtimeUrl ?? config.baseUrl).replace(/\/$/, '');
     this.fetchImpl = config.fetch ?? fetch;
     this.requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.adminUserId = config.adminUserId ?? DEFAULT_ADMIN_USER_ID;
@@ -208,6 +226,7 @@ export class DotwireHostClient {
     this.roleCache = new RoleCache(config.roleCacheTtlMs ?? DEFAULT_ROLE_CACHE_TTL_MS);
     this.adminToken = new CachedToken(() => this.signer.mintToken(this.adminUserId, { role: 'admin', ttl: this.defaultTtl }));
     this.auditorToken = new CachedToken(() => this.signer.mintToken(this.auditorUserId, { role: 'auditor', ttl: this.defaultTtl }));
+    this.webhookSecret = config.webhookSecret === undefined ? undefined : decodeSecret(config.webhookSecret, 'webhookSecret');
     this.presend = config.presend;
     this.postSend = config.postSend;
   }
@@ -434,6 +453,8 @@ export class DotwireHostClient {
             ...(lastSeq !== undefined ? { 'Last-Event-ID': String(lastSeq) } : {})
           },
           signal,
+
+          baseUrl: this.realtimeUrl,
           timeout: false
         });
       } catch (err) {
@@ -682,200 +703,125 @@ export class DotwireHostClient {
     }
   }
 
-  /** Verifies `X-Dotwire-Signature` (when `webhookSecret` is set), runs the local `presend` hook, and mirrors the server's presend webhook response shape. */
+  /** Opens the sealed request with `webhookSecret`, runs the local `presend` hook, and seals the presend verdict for this request. */
   async handlePresendWebhook(request: Request): Promise<Response> {
-    this.ensureWebhookSecret();
-    let text: string;
-    try {
-      text = await readBoundedText(request, this.maxWebhookBodyBytes);
-    } catch (err) {
-      if (err instanceof PayloadTooLargeError) return jsonResponse(413, { allow: false, reason: 'payload_too_large' });
-      throw err;
-    }
-    const result = await this.handlePresendWebhookCore(text, request.headers.get('x-dotwire-signature'), signatureHeadersOf(request));
-    return jsonResponse(result.status, result.body);
+    return this.handleWebhookRequest(request, (body, headers) => this.handlePresendWebhookBody(body, headers));
   }
 
-  async handlePresendWebhookBody(
-    body: unknown,
-    signatureHeader?: string | null,
-    rawBody?: string,
-    headers: WebhookSignatureHeaders = {}
-  ): Promise<WebhookResult> {
-    this.ensureWebhookSecret();
-    const text = rawBody ?? JSON.stringify(body);
-    return this.handlePresendWebhookCore(text, signatureHeader ?? null, headers, body);
-  }
-
-  private async handlePresendWebhookCore(
-    rawText: string,
-    signatureHeader: string | null,
-    headers: WebhookSignatureHeaders,
-    parsedBody?: unknown
-  ): Promise<WebhookResult> {
-    if (!this.verifySignature(rawText, signatureHeader, headers)) {
-      return { status: 401, body: { allow: false, reason: 'invalid_signature' } };
-    }
-    let payload: { roomId?: unknown; senderId?: unknown; content?: unknown };
-    try {
-      payload = (parsedBody ?? JSON.parse(rawText)) as typeof payload;
-    } catch {
-      return { status: 400, body: { allow: false, reason: 'invalid_request' } };
-    }
-    if (typeof payload.roomId !== 'string' || typeof payload.senderId !== 'string' || typeof payload.content !== 'string') {
-      return { status: 400, body: { allow: false, reason: 'invalid_request' } };
+  async handlePresendWebhookBody(body: Uint8Array, headers: WebhookHeaders): Promise<WebhookResult> {
+    const secret = this.requireWebhookSecret();
+    const opened = this.openWebhook(secret, body, headers, 'presend');
+    if (!opened) return UNAUTHORIZED;
+    const payload = parseJson(opened.json) as { roomId?: unknown; senderId?: unknown; content?: unknown } | undefined;
+    if (typeof payload?.roomId !== 'string' || typeof payload.senderId !== 'string' || typeof payload.content !== 'string') {
+      return jsonResult(400, {});
     }
 
+    let verdict: { allow: boolean; content?: string; reason?: string };
     if (!this.presend) {
-      return { status: 200, body: { allow: true } };
-    }
-
-    try {
-      const result = await this.presend({ roomId: payload.roomId, content: payload.content, senderUserId: payload.senderId });
-      if (!result.allow) {
-        return { status: 200, body: { allow: false, reason: result.rejectionReason } };
+      verdict = { allow: true };
+    } else {
+      try {
+        const result = await this.presend({ roomId: payload.roomId, content: payload.content, senderUserId: payload.senderId });
+        verdict = result.allow ? { allow: true, content: result.content } : { allow: false, reason: result.rejectionReason };
+      } catch {
+        verdict = { allow: false, reason: 'presend hook failed' };
       }
-      return { status: 200, body: { allow: true, content: result.content } };
-    } catch {
-      return { status: 200, body: { allow: false, reason: 'presend hook failed' } };
     }
+    const reply = sealReply(secret, opened.timestamp, opened.salt, Buffer.from(JSON.stringify(verdict), 'utf8'));
+    return { status: 200, contentType: OCTET_STREAM, body: reply };
   }
 
-  /** Verifies the signature, runs the local `postSend` hook, and always answers `{}` (postsend is best-effort). */
   async handlePostSendWebhook(request: Request): Promise<Response> {
-    this.ensureWebhookSecret();
-    let text: string;
-    try {
-      text = await readBoundedText(request, this.maxWebhookBodyBytes);
-    } catch (err) {
-      if (err instanceof PayloadTooLargeError) return jsonResponse(413, {});
-      throw err;
-    }
-    const result = await this.handlePostSendWebhookCore(text, request.headers.get('x-dotwire-signature'), signatureHeadersOf(request));
-    return jsonResponse(result.status, result.body);
+    return this.handleWebhookRequest(request, (body, headers) => this.handlePostSendWebhookBody(body, headers));
   }
 
-  async handlePostSendWebhookBody(
-    body: unknown,
-    signatureHeader?: string | null,
-    rawBody?: string,
-    headers: WebhookSignatureHeaders = {}
-  ): Promise<WebhookResult> {
-    this.ensureWebhookSecret();
-    const text = rawBody ?? JSON.stringify(body);
-    return this.handlePostSendWebhookCore(text, signatureHeader ?? null, headers, body);
-  }
-
-  private async handlePostSendWebhookCore(
-    rawText: string,
-    signatureHeader: string | null,
-    headers: WebhookSignatureHeaders,
-    parsedBody?: unknown
-  ): Promise<WebhookResult> {
-    if (!this.verifySignature(rawText, signatureHeader, headers)) {
-      return { status: 401, body: {} };
-    }
-    let payload: { roomId?: unknown; seq?: unknown; senderId?: unknown; content?: unknown; time?: unknown };
-    try {
-      payload = (parsedBody ?? JSON.parse(rawText)) as typeof payload;
-    } catch {
-      return { status: 400, body: {} };
-    }
+  async handlePostSendWebhookBody(body: Uint8Array, headers: WebhookHeaders): Promise<WebhookResult> {
+    const opened = this.openWebhook(this.requireWebhookSecret(), body, headers, 'postsend');
+    if (!opened) return UNAUTHORIZED;
+    const payload = parseJson(opened.json) as
+      | { roomId?: unknown; seq?: unknown; senderId?: unknown; content?: unknown; time?: unknown }
+      | undefined;
     if (
-      typeof payload.roomId !== 'string' ||
+      typeof payload?.roomId !== 'string' ||
       typeof payload.seq !== 'number' ||
       typeof payload.senderId !== 'string' ||
       typeof payload.content !== 'string' ||
       typeof payload.time !== 'string'
     ) {
-      return { status: 400, body: {} };
+      return jsonResult(400, {});
     }
 
-    if (this.postSend) {
-      try {
-        await this.postSend({ roomId: payload.roomId, seq: payload.seq, time: payload.time, content: payload.content, senderUserId: payload.senderId });
-      } catch {
-        // Best-effort: postsend never affects the response the server sees.
-      }
+    try {
+      await this.postSend?.({ roomId: payload.roomId, seq: payload.seq, time: payload.time, content: payload.content, senderUserId: payload.senderId });
+    } catch {
+      return jsonResult(200, {});
     }
-    return { status: 200, body: {} };
+    return jsonResult(200, {});
   }
 
   async handleErasureWebhook(request: Request): Promise<Response> {
-    this.ensureWebhookSecret();
-    let text: string;
-    try {
-      text = await readBoundedText(request, this.maxWebhookBodyBytes);
-    } catch (err) {
-      if (err instanceof PayloadTooLargeError) return jsonResponse(413, { error: 'payload_too_large' });
-      throw err;
-    }
-    const result = await this.handleErasureWebhookCore(text, request.headers.get('x-dotwire-signature'), signatureHeadersOf(request));
-    return jsonResponse(result.status, result.body);
+    return this.handleWebhookRequest(request, (body, headers) => this.handleErasureWebhookBody(body, headers));
   }
 
-  async handleErasureWebhookBody(
-    body: unknown,
-    signatureHeader?: string | null,
-    rawBody?: string,
-    headers: WebhookSignatureHeaders = {}
-  ): Promise<WebhookResult> {
-    this.ensureWebhookSecret();
-    const text = rawBody ?? JSON.stringify(body);
-    return this.handleErasureWebhookCore(text, signatureHeader ?? null, headers, body);
-  }
-
-  private async handleErasureWebhookCore(
-    rawText: string,
-    signatureHeader: string | null,
-    headers: WebhookSignatureHeaders,
-    parsedBody?: unknown
-  ): Promise<WebhookResult> {
-    if (!this.verifySignature(rawText, signatureHeader, headers)) {
-      return { status: 401, body: { error: 'invalid_signature' } };
-    }
-    let notice: ErasureNotice | null;
-    try {
-      notice = (parsedBody ?? JSON.parse(rawText)) as ErasureNotice | null;
-    } catch {
-      return { status: 400, body: {} };
-    }
-    if (typeof notice?.event !== 'string' || typeof notice?.time !== 'string') {
-      return { status: 400, body: {} };
+  async handleErasureWebhookBody(body: Uint8Array, headers: WebhookHeaders): Promise<WebhookResult> {
+    const opened = this.openWebhook(this.requireWebhookSecret(), body, headers, 'erasure');
+    if (!opened) return UNAUTHORIZED;
+    const notice = parseJson(opened.json) as ErasureNotice | undefined;
+    if (typeof notice?.event !== 'string' || typeof notice.time !== 'string') {
+      return jsonResult(400, {});
     }
 
     if (this.config.onErasure) {
       try {
         await this.config.onErasure(notice);
       } catch {
-        return { status: 500, body: { error: 'erasure_handler_failed' } };
+        return jsonResult(500, { error: 'erasure_handler_failed' });
       }
     }
-    return { status: 200, body: {} };
+    return jsonResult(200, {});
+  }
+
+  private async handleWebhookRequest(
+    request: Request,
+    handle: (body: Uint8Array, headers: WebhookHeaders) => Promise<WebhookResult>
+  ): Promise<Response> {
+    this.requireWebhookSecret();
+    let body: Buffer;
+    try {
+      body = await readBoundedBytes(request, this.maxWebhookBodyBytes);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) return toResponse(jsonResult(413, { error: 'payload_too_large' }));
+      throw err;
+    }
+    return toResponse(await handle(body, { timestamp: request.headers.get('x-dotwire-timestamp') }));
+  }
+
+  private openWebhook(
+    secret: Buffer,
+    body: Uint8Array,
+    headers: WebhookHeaders,
+    event: string,
+    nowMs = Date.now()
+  ): { json: Buffer; timestamp: number; salt: Buffer } | null {
+    if (body.byteLength > this.maxWebhookBodyBytes) return null;
+    if (!headers.timestamp || !/^\d+$/.test(headers.timestamp)) return null;
+    const timestamp = Number(headers.timestamp);
+    const tolerance = this.config.webhookToleranceSeconds ?? DEFAULT_WEBHOOK_TOLERANCE_SECONDS;
+    if (Math.abs(nowMs / 1000 - timestamp) > tolerance) return null;
+    const json = openRequest(secret, event, timestamp, body);
+    return json ? { json, timestamp, salt: saltOf(body) } : null;
   }
 
   private get maxWebhookBodyBytes(): number {
     return this.config.maxWebhookBodyBytes ?? DEFAULT_MAX_WEBHOOK_BODY_BYTES;
   }
 
-  private ensureWebhookSecret(): void {
-    if (!this.config.webhookSecret && !this.config.allowUnsignedWebhooks) {
-      throw new Error('webhookSecret is required to handle webhooks; set allowUnsignedWebhooks: true to accept unsigned calls');
+  private requireWebhookSecret(): Buffer {
+    if (!this.webhookSecret) {
+      throw new Error('webhookSecret is required to handle webhooks: base64 of at least 32 random bytes (openssl rand -base64 32), the same value as Dotwire:Webhooks:Secret');
     }
-  }
-
-  private verifySignature(rawBody: string, signatureHeader: string | null, headers: WebhookSignatureHeaders, nowMs = Date.now()): boolean {
-    const secret = this.config.webhookSecret;
-    if (!secret) return this.config.allowUnsignedWebhooks === true;
-
-    if (headers.signatureV2 && headers.timestamp) {
-      if (!/^\d+$/.test(headers.timestamp)) return false;
-      const tolerance = this.config.webhookToleranceSeconds ?? DEFAULT_WEBHOOK_TOLERANCE_SECONDS;
-      if (Math.abs(nowMs / 1000 - Number(headers.timestamp)) > tolerance) return false;
-      return signatureMatches(secret, `${headers.timestamp}.${rawBody}`, headers.signatureV2);
-    }
-
-    return this.config.allowLegacyWebhookSignatures === true && signatureMatches(secret, rawBody, signatureHeader);
+    return this.webhookSecret;
   }
 
   // ---------------------------------------------------------------------
@@ -902,7 +848,7 @@ export class DotwireHostClient {
     const firstRole = cachedRole ?? 'member';
 
     const attempt = async (role: DotwireRole): Promise<Response> => {
-      const token = await this.signer.mintToken(userId, { role, actor: this.adminUserId, ttl: this.defaultTtl });
+      const token = await this.memberToken(userId, role);
       return this.rawFetch(method, path, { ...opts, token });
     };
 
@@ -915,9 +861,19 @@ export class DotwireHostClient {
     }
     return res;
   }
-
+  private memberToken(userId: string, role: DotwireRole): Promise<string> {
+    const actor = this.adminUserId;
+    const key = JSON.stringify([userId, role, actor]);
+    let cached = this.memberTokens.get(key);
+    if (!cached) {
+      if (this.memberTokens.size >= MAX_CACHED_MEMBER_TOKENS) this.memberTokens.clear();
+      cached = new CachedToken(() => this.signer.mintToken(userId, { role, actor, ttl: this.defaultTtl }));
+      this.memberTokens.set(key, cached);
+    }
+    return cached.get();
+  }
   private async rawFetch(method: string, path: string, opts: RawFetchOptions): Promise<Response> {
-    const url = new URL(this.baseUrl + path);
+        const url = new URL((opts.baseUrl ?? this.baseUrl) + path);
     if (opts.query) {
       for (const [key, value] of Object.entries(opts.query)) {
         if (value !== undefined) url.searchParams.set(key, String(value));
@@ -969,20 +925,22 @@ export class DotwireHostClient {
   }
 }
 
-function signatureHeadersOf(request: Request): WebhookSignatureHeaders {
-  return {
-    timestamp: request.headers.get('x-dotwire-timestamp'),
-    signatureV2: request.headers.get('x-dotwire-signature-v2')
-  };
+const UNAUTHORIZED: WebhookResult = { status: 401, contentType: 'application/json', body: Buffer.from('{}') };
+
+function jsonResult(status: number, body: unknown): WebhookResult {
+  return { status, contentType: 'application/json', body: Buffer.from(JSON.stringify(body), 'utf8') };
 }
 
-function signatureMatches(secret: string, payload: string, header: string | null | undefined): boolean {
-  const prefix = 'sha256=';
-  if (!header || !header.startsWith(prefix)) return false;
-  const providedBuf = Buffer.from(header.slice(prefix.length), 'hex');
-  const expectedBuf = createHmac('sha256', secret).update(payload, 'utf8').digest();
-  if (providedBuf.length !== expectedBuf.length) return false;
-  return timingSafeEqual(providedBuf, expectedBuf);
+function toResponse(result: WebhookResult): Response {
+  return new Response(new Uint8Array(result.body), { status: result.status, headers: { 'content-type': result.contentType } });
+}
+
+function parseJson(bytes: Buffer): unknown {
+  try {
+    return JSON.parse(bytes.toString('utf8'));
+  } catch {
+    return undefined;
+  }
 }
 
 function jsonResponse(status: number, body: unknown): Response {

@@ -1,5 +1,8 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using Dotwire.Api;
 using Dotwire.Auth;
 using Dotwire.Nats;
@@ -100,6 +103,27 @@ public static class OfflineApp
                 services?.Invoke(s);
             });
         });
+}
+
+public static class TestWebhooks
+{
+    public const string Secret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    public static readonly byte[] SecretBytes = Convert.FromBase64String(Secret);
+
+    public static (byte[] Envelope, Dotwire.Host.WebhookHeaders Headers) Sealed(string eventName, string json, DateTimeOffset? at = null)
+    {
+        var timestamp = (at ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds();
+        var envelope = WebhookEnvelope.SealRequest(SecretBytes, eventName, timestamp, Encoding.UTF8.GetBytes(json));
+        return (envelope, new Dotwire.Host.WebhookHeaders(timestamp.ToString(CultureInfo.InvariantCulture)));
+    }
+
+    public static JsonElement OpenedReply(Dotwire.Host.WebhookResult result, (byte[] Envelope, Dotwire.Host.WebhookHeaders Headers) request)
+    {
+        var json = WebhookEnvelope.OpenReply(
+            SecretBytes, long.Parse(request.Headers.Timestamp!, CultureInfo.InvariantCulture), WebhookEnvelope.SaltOf(request.Envelope), result.Body);
+        return JsonDocument.Parse(json!).RootElement.Clone();
+    }
 }
 
 public sealed class RecordingAccessLogPublisher() : AccessLogPublisher(

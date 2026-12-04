@@ -1,3 +1,71 @@
+# v0.7.0
+
+A breaking security release. Every security-relevant public-key dependency moves to primitives
+that rest on hash functions and AES (COMPLIANCE.md, "Post-quantum posture"). There is **no
+compatibility mode and no rolling upgrade**: 0.6.0 nodes accept only RS256 and send the old webhook
+format, 0.7.0 nodes the opposite, so servers, host backends and frontends change together, with
+downtime. Follow the cutover order below. No database migration is added (`dotwire/Migrations` is
+unchanged since 0.6.0), but PostgreSQL itself moves to 18.
+
+| Area | Behavior | What to do |
+|---|---|---|
+| 1. Token signatures | RS256 is removed. Tokens must be signed with SLH-DSA (FIPS 205): `SLH-DSA-SHA2-256s` (recommended, NIST level 5) or `SLH-DSA-SHA2-128s` (level 1, for L7 edges). The key decides the variant, and a token whose `alg` doesn't match its key's variant gets `401`. `kid` is still required. | Generate new SLH-DSA keys (AUTH.md, "Key exchange & rotation"). Put the public key in `Auth:Keys:{kid}` on every node and the private key in the host signer. |
+| 2. JWKS removed | `Auth:JwksUrl`, `Auth:JwksRefreshMinutes` and `Auth:AllowInsecureJwksUrl` are removed; setting any of them stops startup with a message pointing here. Keys are inline only, because a forged TLS certificate for the JWKS host would let an attacker inject a key. A private key, an RSA key or another SLH-DSA parameter set in `Auth:Keys` also stops startup. | Remove the JWKS settings and configure `Auth:Keys:{kid}` inline. Rotation is a config change plus a restart on every node. |
+| 3. Token size | A 256s token is about 40 KB (39,918 characters), a 128s token about 11 KB. Kestrel now accepts request lines, total headers and HTTP/2 header fields up to 64 KiB. | Make sure every proxy in front of dotwire allows at least 64 KiB, which in practice means TCP passthrough (row 14). |
+| 4. Host signers and token caching | `Dotwire.Host` `PrivateKeyPem` and `@dotwire/host` `privateKeyPem` take a PKCS#8 SLH-DSA private key; any other key throws at construction. Signing costs 0.23–0.40 s of CPU for 256s (about 0.19 s for 128s). Both SDKs cache their own admin, auditor and per-user actor tokens (refreshed a minute before expiry, at most 1024 actor tokens). `DotwireTokenSigner.Algorithm` / `algorithm` exposes the variant. | Cache the end-user tokens your backend mints for browsers, and reuse each one until shortly before it expires instead of minting per request. |
+| 5. Runtime requirements | `Dotwire.Host` targets `net10.0` only (.NET 8 and 9 reached end of life on 2026-11-10) and no longer depends on `Microsoft.IdentityModel.*`. It needs Linux with OpenSSL 3.5 or later; .NET on Windows and macOS has no SLH-DSA, so the signer throws there. `@dotwire/host` needs Node 24.8.0 or later and no longer depends on `jose`. dotwire itself needs Linux with OpenSSL 3.5+, which the image provides. | Move .NET hosts to .NET 10 on Linux (or Docker). On macOS or Windows, run the host in Docker or use `@dotwire/host`. Upgrade Node hosts to 24.8.0+. |
+| 6. Hub sends on by default | `Dotwire:HubSend:Enabled` and `@dotwire/client`'s `hubSend` now default to `true`. The client sends over the open hub connection when connected and subscribed, and uses REST otherwise or when `sendUrl` is set. Presend runs on the node that accepts the send. | Give gateway nodes outbound access to the webhook URLs. Set `hubSend: false` only if you need every send on REST. |
+| 7. Per-send authorization | Every hub send now checks role and membership like a REST send (database, or the opt-in access cache on `All`/`Api` nodes). A demoted or removed user's next send is refused with `Forbidden` immediately, not at the next sweep. Gateways do one read-pool query per hub send. | Nothing, unless your read pool is tight on gateways; size it for one query per hub send. |
+| 8. Sealed webhook bodies | Every presend, postsend and erasure body is an AES-256-GCM envelope (`application/octet-stream`) with `X-Dotwire-Event` and `X-Dotwire-Timestamp` headers; the plaintext is the same JSON as before. Format: ARCHITECTURE.md, "Webhooks." | Upgrade to the 0.7.0 host SDK handlers, or implement the envelope in a hand-written receiver (`packages/host/src/envelope.ts` is the reference). |
+| 9. Sealed presend replies | The presend reply must be sealed for its request (status `200`, `application/octet-stream`). A plain-JSON reply, a non-200 status or a reply sealed for another request counts as unavailable and goes through `Presend:FailPolicy`. | The SDK handlers seal the verdict for you. Hand-written receivers must seal it (ARCHITECTURE.md, "Webhooks"). |
+| 10. Webhook signatures and secret | `X-Dotwire-Signature`, `X-Dotwire-Signature-V2`, HMAC verification, unsigned webhooks and the legacy options are removed: `AllowUnsignedWebhooks`, `AllowLegacyWebhookSignatures`, `allowUnsignedWebhooks`, `allowLegacyWebhookSignatures`, and the .NET `Handle*WebhookAsync(Stream, string? signatureHeader)` overloads. `Dotwire:Webhooks:Secret` / `WebhookSecret` / `webhookSecret` must be base64 of **at least 32 random bytes**, the same on dotwire and the host. With any webhook URL set, a missing, invalid or short secret stops dotwire; the SDK constructors throw on an invalid or short one. | Generate a new secret with `openssl rand -base64 32` and set it on every node and in the host. |
+| 10a. .NET webhook API | `WebhookHeaders` is now `(string? Timestamp)`. `WebhookResult` is now `(int StatusCode, string ContentType, byte[] Body)`; presend replies are binary, so write all three to the response. | Pass `new WebhookHeaders(req.Headers["X-Dotwire-Timestamp"])`, then set `Response.StatusCode` and `Response.ContentType` from the result and write `Body` to the response stream (`Dotwire.Host` README has a minimal-API helper). |
+| 10b. TypeScript webhook API | `handlePresendWebhookBody`, `handlePostSendWebhookBody` and `handleErasureWebhookBody` take `(body: Uint8Array, headers: { timestamp })` and return `{ status, contentType, body: Uint8Array }`. The `Request`-based handlers still return a `Response`. | Read the raw body (Express: `express.raw({ type: '*/*' })`), pass `{ timestamp: req.get('x-dotwire-timestamp') }`, and send `Buffer.from(r.body)` with `r.status` and `r.contentType`. |
+| 10c. TypeScript `ttl` format | `ttl` and `defaultTokenTtl` are a whole number followed by `s`, `m`, `h` or `d` (for example `"15m"`), narrower than `jose`'s format; anything else throws. | Replace values such as `"1 hour"` or `"90 minutes"` with `"1h"` or `"90m"`. |
+| 11. Container base image | The image is built on Ubuntu 26.04 (`runtime-deps:10.0-resolute`) for OpenSSL 3.5, and ships `/etc/dotwire/pq-openssl.cnf` through `OPENSSL_CONF`. It defaults to `ASPNETCORE_URLS=http://127.0.0.1:8080;https://+:8443`. | Nothing if you use the image. A custom image needs OpenSSL 3.5+ and the same `OPENSSL_CONF`. |
+| 12. TLS key exchange | Every TLS connection dotwire accepts or makes uses TLS 1.3 with `X25519MLKEM768` only. Peers without it (Postgres before 18, NATS without the group, webhook receivers, browsers or tools on older OpenSSL, macOS system `curl`) are refused. | Check every peer. Use a curl built on OpenSSL 3.5+ (for example Homebrew's), or run it in a container. |
+| 13. Production guard | Outside `Development` (unset means Production), startup refuses unless the Postgres read, write and migrator connection strings use `SslMode=VerifyFull` (private CA: `Root Certificate=`), every NATS URL is `tls://` (private CA: `Nats:TlsCaFile`), webhook URLs are `https`, dotwire has an HTTPS endpoint with a certificate, and plain HTTP is bound only to `127.0.0.1`, `[::1]` or `localhost`. `Dotwire:Webhooks:AllowInsecureUrls` and the loopback webhook exception now work only in Development. Each refusal is logged at `Critical`. The bundled `compose.yaml` and `compose.multinode.yaml` set `ASPNETCORE_ENVIRONMENT: Development`. | Set the TLS configuration on every production node (`.env.example` has a production example). Never run production as `Development`. |
+| 14. dotwire terminates TLS | Kestrel serves HTTPS itself from PEM files. Certificates set on the endpoint (`Kestrel__Endpoints__Https__Certificate__Path` / `__KeyPath`) reload when the files change; `Kestrel__Certificates__Default__*` loads once and needs a restart for a new certificate. With 256s keys every proxy in front must be TCP passthrough, because the ~40 KB token exceeds the URL limits of L7 edges (Cloudflare 16 KB, AWS ALB, nginx `http`). With 128s keys (~11 KB) an L7 edge whose URL limit is at least 16 KB works, at the cost of the edge seeing plaintext. | Issue certificates (ECDSA P-384 recommended) and use the endpoint form (ARCHITECTURE.md, "Deployment posture"). Switch any TLS-terminating proxy to TCP passthrough, or move to 128s keys and accept the edge's plaintext view. |
+| 15. PostgreSQL 18+ | PostgreSQL 18 or later is required, with `ssl_groups = 'X25519MLKEM768'` in production; PostgreSQL 17 can't negotiate the group. All 12 migrations apply unchanged on PostgreSQL 18 (TimescaleDB 2.32.0). The compose files move to `timescale/timescaledb:2.32.0-pg18` and mount the volume at `/var/lib/postgresql`, because the pg18 image keeps its data in `/var/lib/postgresql/18/docker`. Managed Postgres without PostgreSQL 18 or without `ssl_groups` is unsupported. | Upgrade Postgres (cutover step 4). Existing dev compose volumes hold PostgreSQL 17 data, so dump them on 0.6.0 and restore into the new stack, or recreate them if the data doesn't matter. |
+| 16. Multinode | HAProxy routes by SNI hostname instead of path (`haproxy.tls.cfg`: `rt.<domain>` to gateways, `api.<domain>` to API nodes), so gateways and API nodes need separate hostnames and certificates. All three SDKs gain `realtimeUrl` / `RealtimeUrl` (SignalR hub in `@dotwire/client`, SSE in the host SDKs), falling back to `baseUrl`. The plain dev cluster routes by port: `:8080` API, `:8081` gateways. NATS routes use TLS, and the replica connects with `sslmode=verify-full`. | Give each role a hostname and certificate, point `realtimeUrl` at the gateway hostname, and use `compose.multinode.tls.yaml` as the reference. |
+
+**Cutover order.**
+
+1. **Prepare.** Generate SLH-DSA keys (256s, or 128s behind an L7 edge), a new webhook secret
+   (`openssl rand -base64 32`), and certificates (ECDSA P-384) for dotwire, Postgres and NATS.
+   Write the new configuration for every node: inline `Auth:Keys`, the JWKS settings removed,
+   `SslMode=VerifyFull` connection strings, `tls://` NATS URLs, the Kestrel endpoint certificate,
+   the endpoint URLs, and the environment.
+2. **Build and test the clients.** Move the host backends to the 0.7.0 SDKs (signer key, sealed
+   webhook handlers, `realtimeUrl`, token caching) and the frontend to `@dotwire/client` 0.7.0.
+3. **Announce downtime, then stop every dotwire node.**
+4. **Postgres.** Back up the database. Upgrade to PostgreSQL 18 (`pg_upgrade`, or `pg_dump` with
+   the old version and restore into the new cluster), set `ssl_groups = 'X25519MLKEM768'`,
+   `ssl_min_protocol_version = 'TLSv1.3'` and the server certificate. Re-clone any read replica
+   from a base backup taken with `sslmode=verify-full` (`pg_basebackup -d '... sslmode=verify-full
+   sslrootcert=...'`).
+5. **NATS.** Enable TLS on the client port and on cluster routes, with
+   `curve_preferences: ["X25519MLKEM768"]` (`tls/nats.conf`, `tls/nats-cluster.conf`), and
+   restart the cluster.
+6. **Deploy the host backends and the frontend.**
+7. **Start dotwire:** the migrating API node first, then the remaining API nodes, then the
+   gateways.
+8. **Check:** `/healthz` answers on every node (over HTTPS with an OpenSSL 3.5+ client), no
+   `crit` lines in the logs (`dotwire refused to start`, `Postgres TLS handshake failed`), a
+   token connects to the hub, a presend round trip succeeds, and an erasure notice is accepted.
+
+**Rollback.** Going back to 0.6.0 means restoring the whole previous setup: RSA keys, HMAC webhook
+handlers on the old SDKs, the old NATS configuration, and the PostgreSQL 17 backup from step 4.
+Anything written while 0.7.0 ran lives only in the PostgreSQL 18 cluster and is lost by that
+restore unless you dump and re-import it yourself.
+
+**Not breaking:** stored messages, `MessageCipher` content encryption and its keys, the audit
+chain, the `dw:*` claims, roles, the REST API shapes and the NATS subjects.
+
+**Roadmap:** the planned "NATS TLS (opt-in)" release is dropped, because NATS TLS is now mandatory in
+production, and so are NATS NKeys: they are Ed25519, an elliptic curve, so they add nothing under
+this threat model.
+
 # v0.6.0
 
 One technically breaking edge: the reserved id `dotwire:erased`. Other changes are additive, except

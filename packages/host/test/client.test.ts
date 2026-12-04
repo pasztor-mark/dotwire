@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decodeJwt, importSPKI, jwtVerify } from 'jose';
+import { createPublicKey, generateKeyPairSync, verify } from 'node:crypto';
 import { DotwireHostClient } from '../src/client.js';
 import { DotwireApiError, PostSendError, PresendRejectedError } from '../src/errors.js';
 import { baseConfig, createFakeFetch, createRoutedFetch, jsonRes, type RecordedCall } from './helpers.js';
-import { TEST_PUBLIC_KEY_PEM } from './keys.js';
+import { DotwireTokenSigner, parseTtl } from '../src/signer.js';
+import { generateTestKeys, TEST_PUBLIC_KEY_PEM } from './keys.js';
+
+const decodeJwt = (token: string): Record<string, any> => JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
 
 function bearerToken(call: RecordedCall): string {
   const auth = call.headers.authorization ?? call.headers.Authorization;
@@ -16,22 +19,42 @@ function bearerToken(call: RecordedCall): string {
 // mintToken / tokenResponse
 // ---------------------------------------------------------------------
 
-test('mintToken produces a JWT verifiable against the public key, with the right claims', async () => {
+
+
+test('mintToken signs an SLH-DSA JWS that verifies against the public key, with the right claims', async () => {
   const client = new DotwireHostClient(baseConfig());
   const token = await client.mintToken('alice', { role: 'auditor', displayName: 'Alice' });
+  const [header, payload, signature] = token.split('.');
 
-  const publicKey = await importSPKI(TEST_PUBLIC_KEY_PEM, 'RS256');
-  const { payload, protectedHeader } = await jwtVerify(token, publicKey, {
-    issuer: 'https://issuer.test',
-    audience: 'dotwire'
-  });
+  const valid = verify(null, Buffer.from(`${header}.${payload}`, 'ascii'), createPublicKey(TEST_PUBLIC_KEY_PEM), Buffer.from(signature, 'base64url'));
 
-  assert.equal(protectedHeader.alg, 'RS256');
-  assert.equal(protectedHeader.kid, 'test-key');
-  assert.equal(payload.sub, 'alice');
-  assert.equal((payload as Record<string, unknown>)['dw:role'], 'auditor');
-  assert.equal((payload as Record<string, unknown>)['dw:name'], 'Alice');
-  assert.ok(typeof payload.exp === 'number');
+  assert.equal(valid, true);
+  assert.deepEqual(JSON.parse(Buffer.from(header, 'base64url').toString()), { alg: 'SLH-DSA-SHA2-128s', kid: 'test-key', typ: 'JWT' });
+  const claims = decodeJwt(token);
+  assert.equal(claims.iss, 'https://issuer.test');
+  assert.equal(claims.aud, 'dotwire');
+  assert.equal(claims.sub, 'alice');
+  assert.equal(claims['dw:role'], 'auditor');
+  assert.equal(claims['dw:name'], 'Alice');
+  assert.equal(claims.nbf, claims.iat);
+  assert.equal(claims.exp! - claims.iat!, 900);
+});
+
+test('the signer emits the key variant as alg and refuses other keys', async () => {
+  const signer = new DotwireTokenSigner(baseConfig({ privateKeyPem: generateTestKeys('slh-dsa-sha2-256s').privateKey }));
+  const token = await signer.mintToken('u1');
+
+  assert.equal(signer.algorithm, 'SLH-DSA-SHA2-256s');
+  assert.equal(JSON.parse(Buffer.from(token.split('.')[0], 'base64url').toString()).alg, 'SLH-DSA-SHA2-256s');
+  assert.throws(() => new DotwireTokenSigner(baseConfig({ privateKeyPem: generateTestKeys('slh-dsa-sha2-192s').privateKey })), /slh-dsa-sha2-192s/);
+  const rsa = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
+  assert.throws(() => new DotwireTokenSigner(baseConfig({ privateKeyPem: rsa.privateKey })), /is rsa/);
+});
+
+test('ttl strings are a whole number followed by s, m, h or d', () => {
+  assert.deepEqual(['90s', '15m', '2h', '1d'].map(parseTtl), [90, 900, 7200, 86400]);
+  assert.throws(() => parseTtl('1.5h'), /invalid ttl/);
+  assert.throws(() => parseTtl('15 minutes'), /invalid ttl/);
 });
 
 test('tokenResponse returns a Response with { token } and default role member when unspecified role lookup 404s', async () => {
@@ -469,73 +492,6 @@ test('handleClientSendBody is the Express-friendly equivalent', async () => {
   assert.deepEqual(result.body, { seq: 1, time: 't' });
 });
 
-test('handlePresendWebhook verifies the signature and runs the configured presend hook', async () => {
-  const client = new DotwireHostClient(
-    baseConfig({ webhookSecret: 'shh', allowLegacyWebhookSignatures: true, presend: (ctx) => ({ allow: true, content: `${ctx.content}!` }) })
-  );
-
-  const bodyText = JSON.stringify({ roomId: '11111111-1111-4111-8111-111111111111', senderId: 'alice', content: 'hi', time: 't', source: 'member' });
-  const { createHmac } = await import('node:crypto');
-  const sig = `sha256=${createHmac('sha256', 'shh').update(bodyText).digest('hex')}`;
-
-  const goodRequest = new Request('https://host.test/webhooks/presend', {
-    method: 'POST',
-    headers: { 'X-Dotwire-Signature': sig, 'X-Dotwire-Event': 'presend' },
-    body: bodyText
-  });
-  const res = await client.handlePresendWebhook(goodRequest);
-  assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { allow: true, content: 'hi!' });
-
-  const badRequest = new Request('https://host.test/webhooks/presend', {
-    method: 'POST',
-    headers: { 'X-Dotwire-Signature': 'sha256=deadbeef', 'X-Dotwire-Event': 'presend' },
-    body: bodyText
-  });
-  const badRes = await client.handlePresendWebhook(badRequest);
-  assert.equal(badRes.status, 401);
-});
-
-test('handlePresendWebhook with allowUnsignedWebhooks skips signature verification', async () => {
-  const client = new DotwireHostClient(baseConfig({ allowUnsignedWebhooks: true, presend: () => ({ allow: false, rejectionReason: 'blocked' }) }));
-  const bodyText = JSON.stringify({ roomId: '11111111-1111-4111-8111-111111111111', senderId: 'alice', content: 'hi', time: 't', source: 'member' });
-  const res = await client.handlePresendWebhook(new Request('https://host.test/webhooks/presend', { method: 'POST', body: bodyText }));
-  assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { allow: false, reason: 'blocked' });
-});
-
-test('handlePresendWebhook defaults to allow when no presend hook is configured', async () => {
-  const client = new DotwireHostClient(baseConfig({ allowUnsignedWebhooks: true }));
-  const bodyText = JSON.stringify({ roomId: '11111111-1111-4111-8111-111111111111', senderId: 'alice', content: 'hi', time: 't', source: 'member' });
-  const res = await client.handlePresendWebhook(new Request('https://host.test/webhooks/presend', { method: 'POST', body: bodyText }));
-  const body = (await res.json()) as { allow: boolean };
-  assert.equal(body.allow, true);
-});
-
-test('handlePostSendWebhook runs the configured postSend hook and always answers {}', async () => {
-  let seen: unknown;
-  const client = new DotwireHostClient(
-    baseConfig({
-      allowUnsignedWebhooks: true,
-      postSend: (ctx) => {
-        seen = ctx;
-      }
-    })
-  );
-  const bodyText = JSON.stringify({ roomId: '11111111-1111-4111-8111-111111111111', seq: 9, senderId: 'alice', content: 'hi', time: 't', source: 'member' });
-  const res = await client.handlePostSendWebhook(new Request('https://host.test/webhooks/postsend', { method: 'POST', body: bodyText }));
-  assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), {});
-  assert.deepEqual(seen, { roomId: '11111111-1111-4111-8111-111111111111', seq: 9, senderUserId: 'alice', content: 'hi', time: 't' });
-});
-
-test('handlePostSendWebhookBody rejects a bad signature with 401', async () => {
-  const client = new DotwireHostClient(baseConfig({ webhookSecret: 'shh' }));
-  const body = { roomId: '11111111-1111-4111-8111-111111111111', seq: 1, senderId: 'a', content: 'hi', time: 't', source: 'member' };
-  const result = await client.handlePostSendWebhookBody(body, 'sha256=nope');
-  assert.equal(result.status, 401);
-});
-
 test('handleClientSend returns the ack (202) when only the local postSend hook fails', async () => {
   const { fetchImpl } = createRoutedFetch({
     'POST /rooms/11111111-1111-4111-8111-111111111111/messages': () => jsonRes(202, { seq: 9, time: 't' })
@@ -713,6 +669,37 @@ test('a 409 surfaces as a Conflict DotwireApiError carrying the server code', as
       assert.equal(err.code, 'legal_hold');
       return true;
     }
+  );
+});
+
+test('fetchAsUser signs once per user and role, even for concurrent calls', async () => {
+  const { fetchImpl, calls } = createFakeFetch(() => jsonRes(200, []));
+  const client = new DotwireHostClient(baseConfig({ fetch: fetchImpl }));
+  const room = '11111111-1111-4111-8111-111111111111';
+
+  await Promise.all([client.getRoomParticipants(room, 'alice'), client.getRoomParticipants(room, 'alice')]);
+  await client.getRoomParticipants(room, 'bob');
+
+  const tokens = calls.map(bearerToken);
+  assert.equal(tokens[0], tokens[1]);
+  assert.notEqual(tokens[0], tokens[2]);
+});
+
+test('streamRoomEvents connects to realtimeUrl while REST stays on baseUrl', async () => {
+  const { fetchImpl, calls } = createFakeFetch((call) => (call.url.includes('/events') ? jsonRes(404, {}) : jsonRes(200, [])));
+  const client = new DotwireHostClient(baseConfig({ fetch: fetchImpl, realtimeUrl: 'https://rt.dotwire.test/' }));
+  const room = '11111111-1111-4111-8111-111111111111';
+
+  await assert.rejects(async () => {
+    for await (const _ of client.streamRoomEvents(room, { asUserId: 'alice', autoResume: false })) {
+      void _;
+    }
+  });
+  await client.getRoomParticipants(room, 'alice');
+
+  assert.deepEqual(
+    calls.map((c) => new URL(c.url).host),
+    ['rt.dotwire.test', 'dotwire.test']
   );
 });
 

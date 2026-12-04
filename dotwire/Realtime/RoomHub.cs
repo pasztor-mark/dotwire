@@ -25,7 +25,9 @@ public sealed class RoomHub(
     SendRateLimiter sendRateLimiter,
     IOptions<DotwireOptions> dotwireOptions,
     DotwireMetrics metrics,
-    AccessLogPublisher accessLog) : Hub
+    AccessLogPublisher accessLog,
+    RoomAccessCheck roomAccess
+    ) : Hub
 {
     private const string ConnectionSlotKey = "dotwire_connection_slot";
 
@@ -152,13 +154,17 @@ public sealed class RoomHub(
         if (!interestManager.IsSubscribed(Context.ConnectionId, roomId))
             throw new HubException("Forbidden");
 
+        var claimedRole = Context.User?.FindFirstValue("dw:role");
+        if (string.IsNullOrEmpty(claimedRole)
+            || !await roomAccess.IsAllowedAsync(roomId, sub, claimedRole, Context.ConnectionAborted))
+            throw new HubException("Forbidden");
+
         var (response, rejection) = await messageSend.SendAsync(roomId, sub, content, idempotencyKey, "hub", Context.ConnectionAborted);
         if (rejection is not null)
             throw new HubException(rejection.Reason is null ? rejection.Code : $"{rejection.Code}:{rejection.Reason}");
 
         return response!;
     }
-
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
         var sub = Context.User?.FindFirstValue("sub");

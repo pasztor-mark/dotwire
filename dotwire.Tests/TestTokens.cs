@@ -1,21 +1,20 @@
-using System.Security.Cryptography;
-using Microsoft.IdentityModel.JsonWebTokens;
-using Microsoft.IdentityModel.Tokens;
+using System.Buffers.Text;
+using System.Text;
+using System.Text.Json.Nodes;
 
 namespace dotwire.Tests;
 
-/// <summary>
-/// The tests play the HOST: they hold a throwaway private key and mint tokens
-/// (AUTH.md's host-side example). dotwire itself only ever sees the public PEM.
-/// </summary>
 public static class TestKeys
 {
     public const string Kid = "test-key-1";
-    public static readonly RSA Rsa = RSA.Create(2048);
-    public static string PublicPem { get; } = Rsa.ExportSubjectPublicKeyInfoPem();
 
-    /// <summary>PKCS#8 private key PEM - what a host app would load into <c>Dotwire.Host.DotwireHostOptions.PrivateKeyPem</c>.</summary>
-    public static string PrivatePem { get; } = Rsa.ExportPkcs8PrivateKeyPem();
+    private static readonly (string PublicPem, string PrivatePem) Pair = SlhDsaTestKeys.Generate("SLH-DSA-SHA2-128s");
+
+    public static string PublicPem => Pair.PublicPem;
+
+    public static string PrivatePem => Pair.PrivatePem;
+
+    public static string OtherPrivatePem { get; } = SlhDsaTestKeys.Generate("SLH-DSA-SHA2-128s").PrivatePem;
 }
 
 public static class TestTokens
@@ -29,30 +28,40 @@ public static class TestTokens
         string? issuer = Issuer,
         string? audience = Audience,
         TimeSpan? ttl = null,
-        RSA? rsa = null,
+        string? privateKeyPem = null,
         string kid = TestKeys.Kid,
         bool includeIat = true,
         DateTime? issuedAt = null,
-        string? actor = null)
+        string? actor = null,
+        string? alg = null)
     {
-        var claims = new Dictionary<string, object> { ["sub"] = sub };
+        var now = DateTimeOffset.UtcNow;
+        var payload = new JsonObject { ["sub"] = sub };
+        if (issuer is not null)
+            payload["iss"] = issuer;
+        if (audience is not null)
+            payload["aud"] = audience;
         if (role is not null)
-            claims["dw:role"] = role;
+            payload["dw:role"] = role;
         if (actor is not null)
-            claims["dw:actor"] = actor;
+            payload["dw:actor"] = actor;
+        payload["nbf"] = now.AddMinutes(-1).ToUnixTimeSeconds();
+        if (includeIat)
+            payload["iat"] = (issuedAt is { } at ? new DateTimeOffset(DateTime.SpecifyKind(at, DateTimeKind.Utc)) : now).ToUnixTimeSeconds();
+        payload["exp"] = now.Add(ttl ?? TimeSpan.FromMinutes(15)).ToUnixTimeSeconds();
 
-        var now = DateTime.UtcNow;
-        return new JsonWebTokenHandler { SetDefaultTimesOnTokenCreation = false }.CreateToken(new SecurityTokenDescriptor
-        {
-            Issuer = issuer,
-            Audience = audience,
-            Claims = claims,
-            NotBefore = now.AddMinutes(-1),
-            IssuedAt = includeIat ? issuedAt ?? now : null,
-            Expires = now.Add(ttl ?? TimeSpan.FromMinutes(15)),
-            SigningCredentials = new SigningCredentials(
-                new RsaSecurityKey(rsa ?? TestKeys.Rsa) { KeyId = kid },
-                SecurityAlgorithms.RsaSha256),
-        });
+        var pem = privateKeyPem ?? TestKeys.PrivatePem;
+        var header = new JsonObject { ["alg"] = alg ?? SlhDsaTestKeys.AlgorithmOf(pem), ["kid"] = kid, ["typ"] = "JWT" };
+        return Jws(header, payload, pem);
     }
+
+    public static string Jws(JsonObject header, JsonObject payload, string privateKeyPem)
+    {
+        var signingInput = Encode(header) + "." + Encode(payload);
+        var signature = SlhDsaTestKeys.Sign(privateKeyPem, Encoding.ASCII.GetBytes(signingInput));
+        return signingInput + "." + Base64Url.EncodeToString(signature);
+    }
+
+    private static string Encode(JsonObject json) =>
+        Base64Url.EncodeToString(Encoding.UTF8.GetBytes(json.ToJsonString()));
 }

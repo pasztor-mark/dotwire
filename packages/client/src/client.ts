@@ -47,6 +47,7 @@ interface RoomState {
 
 export class DotwireClient {
   private readonly baseUrl: string;
+  private readonly realtimeUrl: string;
   private readonly hubPath: string;
   private readonly connection: HubConnection;
   private readonly getToken: () => string | Promise<string>;
@@ -69,6 +70,7 @@ export class DotwireClient {
     }
 
     this.baseUrl = options.baseUrl.replace(/\/$/, '');
+        this.realtimeUrl = (options.realtimeUrl ?? options.baseUrl).replace(/\/$/, '');
     this.hubPath = options.hubPath ?? '/hub/rooms';
 
     if (options.getAccessToken) {
@@ -84,7 +86,7 @@ export class DotwireClient {
   }
 
   private buildConnection(): HubConnection {
-    const url = `${this.baseUrl}${this.hubPath}`;
+        const url = `${this.realtimeUrl}${this.hubPath}`;
     const httpOptions: IHttpConnectionOptions = {
       accessTokenFactory: () => this.getToken()
     };
@@ -332,7 +334,7 @@ export class DotwireClient {
 
     try {
       if (
-        this.options.hubSend &&
+        (this.options.hubSend ?? true) &&
         !this.options.sendUrl &&
         this.connection.state === HubConnectionState.Connected &&
         this.subscribedRooms.has(roomId)
