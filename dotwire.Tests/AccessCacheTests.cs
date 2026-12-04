@@ -166,7 +166,7 @@ public class AccessCacheTests
                     {
                         last = cache.BeginRead();
                         cache.Store(Room, "u", "member", last);
-                        stores++;
+                        Interlocked.Increment(ref stores);
                     }
                     if (cache.TryGet(Room, "u", out _)) failures.Enqueue($"round {r}: reader hit after evict");
                     cache.Store(Room, "u", "member", last);
@@ -184,7 +184,9 @@ public class AccessCacheTests
         for (var r = 0; r < rounds; r++)
         {
             var preEvict = cache.BeginRead();
+            var storesBefore = Interlocked.Read(ref stores);
             if (!barrier.SignalAndWait(timeout, ct)) { failures.Enqueue("evictor start timeout"); break; }
+            if (!SpinWait.SpinUntil(() => Interlocked.Read(ref stores) > storesBefore, timeout)) { failures.Enqueue($"round {r}: reader never stored"); break; }
             Thread.SpinWait(rnd.Next(0, 400));
             cache.Evict(Room, "u");
             if (cache.TryGet(Room, "u", out _)) failures.Enqueue($"round {r}: evictor hit right after evict");
