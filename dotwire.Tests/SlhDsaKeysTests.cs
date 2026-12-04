@@ -123,5 +123,55 @@ public class SlhDsaKeysTests
         Assert.Equal(valid, result.IsValid);
     }
 
+    [Fact]
+    public void VerifiedCache_BindsInputAndSignature_AndCachesOnlyValidSignatures()
+    {
+        var (publicPem, privatePem) = SlhDsaTestKeys.Generate(SlhDsaKeys.Sha2_128s);
+        var key = SlhDsaKeys.ImportPublicKey("k1", publicPem);
+        var data = "header.payload"u8.ToArray();
+        var signature = SlhDsaTestKeys.Sign(privatePem, data);
+
+        byte[] forged = [.. signature];
+        forged[100] ^= 1;
+        Assert.False(key.Verify(data, forged));
+        Assert.False(key.Verify(data, signature.AsSpan(1)));
+        Assert.Equal(0, key.VerifiedCount);
+
+        Assert.True(key.Verify(data, signature));
+        Assert.True(key.Verify(data, signature));
+        Assert.Equal(1, key.VerifiedCount);
+
+        Assert.False(key.Verify(data, forged));
+        Assert.False(key.Verify("header.payloaX"u8, signature));
+        Assert.Equal(1, key.VerifiedCount);
+    }
+
+    [Fact]
+    public async Task Handler_StillChecksClaims_WhenTheSignatureIsCached()
+    {
+        var (publicPem, privatePem) = SlhDsaTestKeys.Generate(SlhDsaKeys.Sha2_128s);
+        var key = SlhDsaKeys.ImportPublicKey("k1", publicPem);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var signingInput = Encode($$"""{"alg":"{{SlhDsaKeys.Sha2_128s}}","kid":"k1","typ":"JWT"}""") + "." +
+                           Encode($$"""{"iss":"host","aud":"dotwire","sub":"u1","nbf":{{now - 120}},"exp":{{now - 10}}}""");
+        var token = signingInput + "." +
+                    Base64Url.EncodeToString(SlhDsaTestKeys.Sign(privatePem, Encoding.ASCII.GetBytes(signingInput)));
+        TokenValidationParameters Parameters(TimeSpan skew, string audience) => new()
+        {
+            ValidIssuer = "host",
+            ValidAudience = audience,
+            ValidAlgorithms = SlhDsaKeys.Algorithms,
+            IssuerSigningKey = key,
+            ClockSkew = skew,
+        };
+        var handler = new JsonWebTokenHandler();
+
+        Assert.True((await handler.ValidateTokenAsync(token, Parameters(TimeSpan.FromMinutes(1), "dotwire"))).IsValid);
+        Assert.Equal(1, key.VerifiedCount);
+
+        Assert.False((await handler.ValidateTokenAsync(token, Parameters(TimeSpan.Zero, "dotwire"))).IsValid);
+        Assert.False((await handler.ValidateTokenAsync(token, Parameters(TimeSpan.FromMinutes(1), "other"))).IsValid);
+    }
+
     private static string Encode(string json) => Base64Url.EncodeToString(Encoding.UTF8.GetBytes(json));
 }

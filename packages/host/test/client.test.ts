@@ -805,3 +805,11 @@ test('exportUser maps accessLog entries, nulls, and a missing property to []', a
   const legacy = await new DotwireHostClient(baseConfig({ fetch: legacyFetch })).exportUser('dave');
   assert.deepEqual(legacy.accessLog, []);
 });
+
+test('a short defaultTokenTtl still reuses the cached admin token', async () => {
+  const { fetchImpl, calls } = createFakeFetch(() => jsonRes(404, {}));
+  const client = new DotwireHostClient(baseConfig({ fetch: fetchImpl, defaultTokenTtl: '1m' }));
+  await client.getUserRole('alice');
+  await client.getUserRole('bob');
+  assert.equal(bearerToken(calls[0]), bearerToken(calls[1]));
+});

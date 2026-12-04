@@ -125,7 +125,7 @@ interface RawFetchOptions {
 class CachedToken {
   private readonly mint: () => Promise<string>;
   private token: string | undefined;
-  private expiresAtSeconds = 0;
+  private refreshAtSeconds = 0;
   private pending: Promise<string> | undefined;
 
   constructor(mint: () => Promise<string>) {
@@ -134,13 +134,14 @@ class CachedToken {
 
   get(): Promise<string> {
     const now = Date.now() / 1000;
-    if (this.token && this.expiresAtSeconds - now > TOKEN_REFRESH_MARGIN_SECONDS) {
+    if (this.token && now < this.refreshAtSeconds) {
       return Promise.resolve(this.token);
     }
     this.pending ??= this.mint()
       .then((token) => {
         this.token = token;
-        this.expiresAtSeconds = decodeExpiry(token) ?? now + 900;
+        const expiresAt = decodeExpiry(token) ?? now + 900;
+        this.refreshAtSeconds = expiresAt - Math.min(TOKEN_REFRESH_MARGIN_SECONDS, (expiresAt - now) / 2);
         return token;
       })
       .finally(() => {

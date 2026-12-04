@@ -257,14 +257,6 @@ if (nodeRole is NodeRole.All or NodeRole.Gateway)
 
 var app = builder.Build();
 
-if (!string.IsNullOrEmpty(webhooksOptions.Presend.Url) || !string.IsNullOrEmpty(webhooksOptions.PostSend.Url) ||
-    !string.IsNullOrEmpty(webhooksOptions.Erasure.Url))
-{
-    if (string.IsNullOrEmpty(webhooksOptions.Secret))
-        app.Logger.LogWarning(
-            "Webhook URLs are configured without Dotwire:Webhooks:Secret; hosts cannot verify webhook calls.");
-}
-
 if (!string.IsNullOrEmpty(webhooksOptions.PostSend.Url) && string.IsNullOrEmpty(webhooksOptions.Erasure.Url))
     app.Logger.LogWarning(
         "Dotwire:Webhooks:PostSend:Url is set without Dotwire:Webhooks:Erasure:Url; the postsend receiver is never told about erasures.");
@@ -294,6 +286,7 @@ app.Use((context, next) =>
 
     return next(context);
 });
+app.Use(EncodedSlashRouteValues.Restore);
 app.UseAuthentication();
 app.UseRateLimiter();
 app.UseAuthorization();
