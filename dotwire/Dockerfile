@@ -10,7 +10,7 @@ COPY . .
 WORKDIR "/src/dotwire"
 RUN dotnet publish "./dotwire.csproj" -c $BUILD_CONFIGURATION -o /app/publish
 
-FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-resolute@sha256:fa1bf193c81a06f36ed052f267a4c278030c08d06524178654ee5fc5cf9132a7 AS final
+FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-resolute@sha256:bb627767cb43e5a2112d5d1076e459a70e91aa6ac2ec3150d5fd3d842343bfeb AS final
 LABEL org.opencontainers.image.source="https://github.com/pasztor-mark/dotwire" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY dotwire/pq-openssl.cnf /etc/dotwire/pq-openssl.cnf
