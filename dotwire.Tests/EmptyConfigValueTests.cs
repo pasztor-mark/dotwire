@@ -18,6 +18,7 @@ public class EmptyConfigValueTests(WebApplicationFactory<Program> factory) : ICl
     [InlineData("Dotwire:DisableAllLogging")]
     [InlineData("Dotwire:EnableTracing")]
     [InlineData("Dotwire:HubSend:Enabled")]
+    [InlineData("Dotwire:Kestrel:PreferInlineScheduling")]
     [InlineData("Dotwire:MembershipSweepSeconds")]
     [InlineData("Dotwire:Role")]
     public async Task EmptyValue_StartsWithDefaults(string key)

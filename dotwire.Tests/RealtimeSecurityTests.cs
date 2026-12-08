@@ -134,6 +134,39 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
     }
 
     [Fact]
+    public async Task Subscribe_WithBatching_RunsBothChecksThroughTheBatcher()
+    {
+        var room = Guid.NewGuid();
+        var store = MemberStore(room);
+        var app = OfflineApp.Create(factory, store, b => b.UseSetting("Dotwire:AuthBatching:Enabled", "true"));
+
+        await using var connection = Connect(app, TestTokens.Mint("u1"));
+        await connection.StartAsync(Ct);
+        await connection.InvokeAsync("Subscribe", room, Ct);
+
+        Assert.Equal(2, store.CombinedChecks);
+        Assert.Single(app.Services.GetRequiredService<RoomInterestManager>().LiveSubscriptions());
+    }
+
+    [Fact]
+    public async Task Subscribe_WithBatching_RevokedWhileRegistering_IsForbiddenAndUnsubscribed()
+    {
+        var store = new FakeAccessStore();
+        store.Roles["u1"] = "member";
+        var room = Guid.NewGuid();
+        store.MembershipOverride = (_, _, call) => call == 1;
+        var app = OfflineApp.Create(factory, store, b => b.UseSetting("Dotwire:AuthBatching:Enabled", "true"));
+
+        await using var connection = Connect(app, TestTokens.Mint("u1"));
+        await connection.StartAsync(Ct);
+        var ex = await Assert.ThrowsAsync<HubException>(() => connection.InvokeAsync("Subscribe", room, Ct));
+
+        Assert.Contains("Forbidden", ex.Message);
+        Assert.Equal(2, store.CombinedChecks);
+        Assert.Empty(app.Services.GetRequiredService<RoomInterestManager>().LiveSubscriptions());
+    }
+
+    [Fact]
     public async Task Hub_ConnectionsPerUserAreCapped()
     {
         var store = new FakeAccessStore();
@@ -366,6 +399,25 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
         var response = await client.GetAsync($"/rooms/{room}/events", HttpCompletionOption.ResponseHeadersRead, Ct);
 
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Empty(app.Services.GetRequiredService<RoomInterestManager>().LiveSubscriptions());
+        Assert.Equal(0, app.Services.GetRequiredService<UserConnectionLimiter>().CountFor("u1"));
+    }
+
+    [Fact]
+    public async Task Sse_WithBatching_RevokedWhileRegistering_Is403()
+    {
+        var store = new FakeAccessStore();
+        store.Roles["u1"] = "member";
+        var room = Guid.NewGuid();
+        store.MembershipOverride = (_, _, call) => call == 1;
+        var app = OfflineApp.Create(factory, store, b => b.UseSetting("Dotwire:AuthBatching:Enabled", "true"));
+        var client = app.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await TestTickets.ExchangeAsync(app, TestTokens.Mint("u1"), Ct));
+
+        var response = await client.GetAsync($"/rooms/{room}/events", HttpCompletionOption.ResponseHeadersRead, Ct);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Equal(2, store.CombinedChecks);
         Assert.Empty(app.Services.GetRequiredService<RoomInterestManager>().LiveSubscriptions());
         Assert.Equal(0, app.Services.GetRequiredService<UserConnectionLimiter>().CountFor("u1"));
     }

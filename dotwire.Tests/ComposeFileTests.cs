@@ -105,6 +105,42 @@ public class ComposeFileTests
     }
 
     [Fact]
+    public void KestrelSchedulingKey_PassedThroughOnEveryDotwireService()
+    {
+        const string entry = "Dotwire__Kestrel__PreferInlineScheduling: \"${Dotwire__Kestrel__PreferInlineScheduling:-false}\"";
+
+        foreach (var file in new[] { "compose.yaml", "compose.multinode.yaml" })
+        {
+            var lines = File.ReadAllLines(Path.Combine(RepoRoot(), file));
+            var services = lines.Count(l => l.Contains("Dotwire__Encryption__ActiveKeyId:"));
+
+            Assert.True(services >= 1, $"{file} has no dotwire service");
+            Assert.Equal(services, lines.Count(l => l.Contains(entry)));
+        }
+    }
+
+    [Fact]
+    public void EnvExample_ListsKestrelSchedulingKey()
+    {
+        var lines = File.ReadAllLines(Path.Combine(RepoRoot(), ".env.example"));
+        Assert.Contains(lines, l => l.StartsWith("# Dotwire__Kestrel__PreferInlineScheduling=false"));
+    }
+
+    [Fact]
+    public void DefaultComposeFiles_KeepTheirDefaults()
+    {
+        foreach (var file in new[] { "compose.yaml", "compose.multinode.yaml" })
+        {
+            var text = File.ReadAllText(Path.Combine(RepoRoot(), file));
+
+            Assert.Contains("DOTNET_GCDynamicAdaptationMode: \"1\"", text);
+            Assert.Contains("${Dotwire__AuthBatching__Enabled:-false}", text);
+            Assert.Contains("${Dotwire__Kestrel__PreferInlineScheduling:-false}", text);
+            Assert.DoesNotContain("PreferInlineScheduling: \"true\"", text);
+        }
+    }
+
+    [Fact]
     public void EnvExample_ListsCompressionKey()
     {
         var lines = File.ReadAllLines(Path.Combine(RepoRoot(), ".env.example"));

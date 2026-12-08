@@ -259,7 +259,8 @@ the read pool against the primary or a synchronous replica if that window matter
 `AccessLookupBatcher` sends room authorization lookups to `IAccessStore.GetRolesAndMembershipsAsync`,
 a single `unnest` query over `(room_id, user_id)` pairs. A request joins only a batch that has not
 been sent yet, so every decision still comes from a read that started after the request arrived,
-and a batch of one uses the single-row lookup. At most `Dotwire:AuthBatching:MaxInFlight` batches run
+and a batch of one uses the single-row lookup. The hub `Subscribe` checks and the SSE re-check use the
+batcher too, and never the decision cache. At most `Dotwire:AuthBatching:MaxInFlight` batches run
 per node (default `2`, range `1..64`), each with at most `Dotwire:AuthBatching:MaxBatchSize` pairs
 (default `512`, range `1..4096`). The optional REST decision cache (`Dotwire:AuthCacheSeconds`, default
 `0`, range `0..60`) is described under "Concurrency and fanout disciplines." **Shard-key discipline:** every hot-path query includes `room_id`.
@@ -646,6 +647,9 @@ there is no excuse to relax them under schedule pressure.
 - **Server GC with DATAS**, plus raised file-descriptor limits and socket backlog, documented
   in deployment docs and set in the compose file. WHY: connection-dense workloads need GC and
   OS limits tuned away from their interactive-workload defaults.
+- **Kestrel inline scheduling stays off.** `Dotwire:Kestrel:PreferInlineScheduling` (default
+  `false`) runs socket continuations on Kestrel's I/O threads; one slow handler then stalls every
+  other connection on that thread, so enable it only after measuring a gain on your own workload.
 - **L4/TCP passthrough load-balancer guidance.** WHY: WebSockets-only with no sticky sessions
   permits a dumb TCP proxy, which minimizes per-connection proxy overhead compared to an L7
   proxy terminating and inspecting every connection. Both bundled HAProxy configs run in

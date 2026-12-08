@@ -35,6 +35,8 @@ public sealed class DotwireOptions
 
     public AuthBatchingOptions AuthBatching { get; set; } = new();
 
+    public KestrelTuningOptions Kestrel { get; set; } = new();
+
     public int AuthCacheSeconds { get; set; }
 
     public bool DisableDebugLogging { get; set; }
@@ -49,6 +51,11 @@ public sealed class DotwireOptions
 public sealed class HubSendOptions
 {
     public bool Enabled { get; set; } = true;
+}
+
+public sealed class KestrelTuningOptions
+{
+    public bool PreferInlineScheduling { get; set; }
 }
 
 public sealed class AuthBatchingOptions

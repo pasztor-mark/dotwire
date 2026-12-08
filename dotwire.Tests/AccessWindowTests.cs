@@ -165,12 +165,12 @@ public class AccessWindowTests(WebApplicationFactory<Program> factory) : IClassF
         store.Members[(RoomId, "u1")] = true;
         var nats = DispatchProxy.Create<INatsConnection, RealtimeFanoutUnitTests.CountingNats>();
         var hub = new RoomHub(
-            store, manager,
+            manager,
             new PresenceCoalescer(nats, Options.Create(new NatsOptions { Enabled = false }), NullLogger<PresenceCoalescer>.Instance),
             new TypingThrottle(),
             new UserConnectionLimiter(Options.Create(new DotwireOptions())),
             nats, Options.Create(new NatsOptions()), null!, null!, Options.Create(new DotwireOptions()),
-            TestMetrics.Create().Metrics, log, new RoomAccessCheck(new FakeAccessStore(), TestMetrics.Create().Metrics, null, null))
+            TestMetrics.Create().Metrics, log, new RoomAccessCheck(store, TestMetrics.Create().Metrics, null, null))
         {
             Context = new NoExpContext(),
         };

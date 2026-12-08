@@ -32,6 +32,7 @@ services:
       Dotwire__DisableAllLogging: "${Dotwire__DisableAllLogging:-false}"
       Dotwire__DisableMetrics: "${Dotwire__DisableMetrics:-false}"
       Dotwire__EnableTracing: "${Dotwire__EnableTracing:-false}"
+      Dotwire__Kestrel__PreferInlineScheduling: "${Dotwire__Kestrel__PreferInlineScheduling:-false}"
       OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}"
       Dotwire__Encryption__Keys__k1: "${Dotwire__Encryption__Keys__k1:?set Dotwire__Encryption__Keys__k1 in .env}"
       Nats__Url: "nats://nats:4222"

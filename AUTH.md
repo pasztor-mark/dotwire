@@ -71,9 +71,11 @@ practice means TCP passthrough for 256s keys (ARCHITECTURE.md, "Deployment postu
 **Cost:** measured signing takes 0.23–0.40 s of CPU for 256s and about 0.19 s for 128s;
 verification takes about 0.3–0.44 ms (256s) and 0.2 ms (128s). Verification stays cheap on
 dotwire: each node remembers, per key, the SHA-256 of every signing input and signature that
-verified (up to 100,000, each for 10 minutes), so a reused token costs a hash (about 11 µs for
+verified (up to 200,000, each for 10 minutes), so a reused token costs a hash (about 11 µs for
 256s) instead of a full verification. Only valid signatures are remembered, and `exp`, `aud`,
-`iss` and the later pipeline stages are still checked on every request. Signing is the host's cost, so **hosts must cache tokens** and reuse each one until
+`iss` and the later pipeline stages are still checked on every request. When the cache is full,
+expired entries are removed first. Only if it is still above 90% of capacity are other entries
+removed, down to 90%. Only those tokens are verified again. Signing is the host's cost, so **hosts must cache tokens** and reuse each one until
 shortly before it expires. Both host SDKs cache their own admin, auditor and per-user actor
 tokens (refreshed a minute before expiry, at most 1024 cached actor tokens). Tokens a host
 mints for its browsers must be cached by the host as well; `@dotwire/client`'s token manager

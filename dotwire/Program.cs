@@ -47,7 +47,7 @@ var dotwireOptions = builder.Configuration.GetSection(DotwireOptions.SectionName
 LogSwitches.Apply(builder.Logging, dotwireOptions, builder.Configuration);
 Telemetry.Apply(builder.Services, dotwireOptions, builder.Configuration["OTEL_SERVICE_NAME"]);
 builder.WebHost.ConfigureKestrel(k => { k.Limits.MaxRequestBodySize = dotwireOptions.MaxRequestBodyBytes; k.Limits.MaxRequestLineSize = 64 * 1024; k.Limits.MaxRequestHeadersTotalSize = 64 * 1024; k.Limits.Http2.MaxRequestHeaderFieldSize = 64 * 1024; });
-builder.WebHost.UseSockets(o => o.Backlog = 65535);
+builder.WebHost.UseSockets(o => { o.Backlog = 65535; o.UnsafePreferInlineScheduling = dotwireOptions.Kestrel.PreferInlineScheduling; });
 
 var bootLoggers = LoggerFactory.Create(b =>
 {

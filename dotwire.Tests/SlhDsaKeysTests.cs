@@ -147,6 +147,12 @@ public class SlhDsaKeysTests
     }
 
     [Fact]
+    public void VerifiedCache_Holds200000Entries()
+    {
+        Assert.Equal(200_000, SlhDsaSecurityKey.MaxVerifiedSignatures);
+    }
+
+    [Fact]
     public async Task Handler_StillChecksClaims_WhenTheSignatureIsCached()
     {
         var (publicPem, privatePem) = SlhDsaTestKeys.Generate(SlhDsaKeys.Sha2_128s);

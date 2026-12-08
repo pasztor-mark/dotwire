@@ -34,7 +34,7 @@ public static class Events
             IOptions<NatsOptions> natsOptions,
             RoomInterestManager interestManager,
             Dotwire.Realtime.PresenceCoalescer presenceCoalescer,
-            IAccessStore accessStore,
+            RoomAccessCheck roomAccess,
             UserConnectionLimiter connectionLimiter,
             IOptions<SseOptions> sseOptionsAccessor,
             AccessLogPublisher accessLog,
@@ -91,7 +91,7 @@ public static class Events
 
                 (var reader, revoked) = await interestManager.RegisterSseConnectionAsync(roomGuid, connectionId, userId, sseOptions.BufferSize, role, opened);
 
-                if (!await accessStore.IsMemberAsync(roomGuid, userId, http.RequestAborted))
+                if (!await roomAccess.IsMemberAsync(roomGuid, userId, http.RequestAborted))
                 {
                     interestManager.UnregisterSseConnection(roomGuid, connectionId, AccessEvents.Revoked);
                     http.Response.StatusCode = StatusCodes.Status403Forbidden;
