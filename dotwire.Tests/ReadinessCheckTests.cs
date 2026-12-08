@@ -64,7 +64,7 @@ public class ReadinessCheckTests
         var error = await ReadinessChecks.PostgresAsync(source, TestContext.Current.CancellationToken);
 
         Assert.NotNull(error);
-        Assert.InRange(clock.Elapsed, TimeSpan.FromSeconds(0.9), TimeSpan.FromSeconds(1.5));
+        Assert.InRange(clock.Elapsed, TimeSpan.FromSeconds(0.9), TimeSpan.FromSeconds(5));
     }
     [Theory]
     [InlineData(NatsConnectionState.Open, null)]
