@@ -136,8 +136,31 @@ public class ComposeFileTests
             Assert.Contains("DOTNET_GCDynamicAdaptationMode: \"1\"", text);
             Assert.Contains("${Dotwire__AuthBatching__Enabled:-false}", text);
             Assert.Contains("${Dotwire__Kestrel__PreferInlineScheduling:-false}", text);
+            Assert.Contains("${Nats__GroupCommit__Enabled:-false}", text);
             Assert.DoesNotContain("PreferInlineScheduling: \"true\"", text);
         }
+    }
+
+    [Fact]
+    public void GroupCommitKey_PassedThroughOnEveryDotwireService()
+    {
+        const string entry = "Nats__GroupCommit__Enabled: \"${Nats__GroupCommit__Enabled:-false}\"";
+
+        foreach (var file in new[] { "compose.yaml", "compose.multinode.yaml" })
+        {
+            var lines = File.ReadAllLines(Path.Combine(RepoRoot(), file));
+            var services = lines.Count(l => l.Contains("Dotwire__Encryption__ActiveKeyId:"));
+
+            Assert.True(services >= 1, $"{file} has no dotwire service");
+            Assert.Equal(services, lines.Count(l => l.Contains(entry)));
+        }
+    }
+
+    [Fact]
+    public void EnvExample_ListsGroupCommitKey()
+    {
+        var lines = File.ReadAllLines(Path.Combine(RepoRoot(), ".env.example"));
+        Assert.Contains(lines, l => l.StartsWith("# Nats__GroupCommit__Enabled=false"));
     }
 
     [Fact]

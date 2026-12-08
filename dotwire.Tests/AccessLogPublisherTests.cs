@@ -40,7 +40,7 @@ public class AccessLogPublisherTests
         window ?? Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(30));
 
     private static AccessLogPublisher Create(INatsJSContext? js, DotwireMetrics metrics, bool enabled = true) => new(
-        js!,
+        new JetStreamGroupCommitter(null!, js!, metrics, NullLogger.Instance, false, JetStreamGroupCommitter.AccessLog, TimeSpan.FromSeconds(5)),
         Options.Create(new NatsOptions { Enabled = true }),
         Options.Create(new AccessLogOptions { Enabled = enabled }),
         metrics,

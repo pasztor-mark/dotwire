@@ -34,6 +34,7 @@ public sealed class DotwireMetrics
     private readonly Counter<long> _connects;
     private readonly Histogram<double> _authLookupDuration;
     private readonly Histogram<int> _authBatchSize;
+    private readonly Histogram<int> _jetStreamBatchSize;
 
     private static readonly InstrumentAdvice<double> LatencyBuckets = new()
     {
@@ -61,6 +62,8 @@ public sealed class DotwireMetrics
         _authLookupDuration = _meter.CreateHistogram("dotwire.auth.lookup.duration", "s", null, null, LatencyBuckets);
         _authBatchSize = _meter.CreateHistogram("dotwire.auth.batch.size", "{lookup}", null, null,
             new InstrumentAdvice<int> { HistogramBucketBoundaries = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512] });
+        _jetStreamBatchSize = _meter.CreateHistogram("dotwire.jetstream.batch.size", "{message}", null, null,
+            new InstrumentAdvice<int> { HistogramBucketBoundaries = [1, 2, 4, 8, 16, 32, 64, 128, 256] });
     }
 
     public void AccessLogUnavailable(string evt) =>
@@ -102,6 +105,12 @@ public sealed class DotwireMetrics
             new KeyValuePair<string, object?>("credential", credential));
 
     public void AuthBatch(int size) => _authBatchSize.Record(size);
+
+    public void JetStreamBatch(string stream, string outcome, int size) =>
+        _jetStreamBatchSize.Record(
+            size,
+            new KeyValuePair<string, object?>("stream", stream),
+            new KeyValuePair<string, object?>("outcome", outcome));
 
     public void AuditUnavailable() => _auditUnavailable.Add(1);
 

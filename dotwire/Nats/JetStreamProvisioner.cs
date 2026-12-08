@@ -31,7 +31,7 @@ public static class JetStreamProvisioner
                     options.RoomsStream, options.AuditStream, options.PostgresWriterConsumer);
                 return;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException && attempt < maxAttempts)
+            catch (Exception ex) when (ex is not OperationCanceledException and not StartupRefusedException && attempt < maxAttempts)
             {
                 logger.LogWarning("NATS not ready (attempt {Attempt}/{Max}): {Message}",
                     attempt, maxAttempts, ex.Message);
@@ -43,12 +43,13 @@ public static class JetStreamProvisioner
     private static async Task ProvisionOnceAsync(
         INatsJSContext js, Dotwire.Configuration.NatsOptions options, WebhooksOptions? webhooks, AccessLogOptions? accessLog, CancellationToken ct)
     {
-        await js.CreateOrUpdateStreamAsync(
+        RequireAtomic(options, await js.CreateOrUpdateStreamAsync(
             new StreamConfig(options.RoomsStream, [options.RoomsSubjectFilter])
             {
                 Storage = StreamConfigStorage.File,
                 MaxAge = TimeSpan.FromHours(options.RoomsMaxAgeHours),
-            }, ct);
+                AllowAtomicPublish = options.GroupCommit.Enabled,
+            }, ct));
 
         await js.CreateOrUpdateStreamAsync(
             new StreamConfig(options.AuditStream, [options.AuditSubject])
@@ -82,14 +83,15 @@ public static class JetStreamProvisioner
 
         if (accessLog?.Enabled == true)
         {
-            await js.CreateOrUpdateStreamAsync(
+            RequireAtomic(options, await js.CreateOrUpdateStreamAsync(
                 new StreamConfig(options.AccessLogStream, [options.AccessLogSubject])
                 {
                     Storage = StreamConfigStorage.File,
                     Retention = StreamConfigRetention.Interest,
                     Discard = StreamConfigDiscard.New,
                     MaxBytes = options.AccessLogMaxBytes,
-                }, ct);
+                    AllowAtomicPublish = options.GroupCommit.Enabled,
+                }, ct));
 
             await js.CreateOrUpdateConsumerAsync(
                 options.AccessLogStream,
@@ -123,5 +125,13 @@ public static class JetStreamProvisioner
                 MaxDeliver = -1,
                 Backoff = ErasureNotifierService.Backoff,
             }, ct);
+    }
+
+    private static void RequireAtomic(NatsOptions options, INatsJSStream stream)
+    {
+        if (options.GroupCommit.Enabled && !stream.Info.Config.AllowAtomicPublish)
+            throw new StartupRefusedException(
+                $"Nats:GroupCommit:Enabled is true, but JetStream stream {stream.Info.Config.Name} came back without allow_atomic. " +
+                "The NATS server does not support atomic batch publish (it needs NATS 2.15.3 or later). Upgrade NATS or set Nats:GroupCommit:Enabled=false.");
     }
 }

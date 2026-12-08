@@ -31,6 +31,8 @@ reconnect/replay story has to be built on sequence numbers rather than on Postgr
 current. (The history endpoint hides most of that lag by topping its page up from the
 JetStream tail — see "Read path.")
 
+**Group commit (opt-in).** With `Nats__GroupCommit__Enabled=true` (default `false`), concurrent publishes for message sends and access-log events are sent as one atomic JetStream batch, which NATS flushes once; a lone message is published as before, and audit events and erasure notices are never batched. The option is useful only when NATS runs with `jetstream { sync_interval: always }`, which makes NATS flush every write to disk before it acknowledges. Without group commit that caps a stream at the disk's fsync rate. It needs NATS 2.15.3 or later and the same value on every node; a mismatch falls back to single publishes and logs a warning. NATS batch limits must stay at their defaults, which allow at least 256 messages per batch.
+
 **Ordering token:** the JetStream stream sequence, monotonic within a room (each room has its
 own subject on the stream, so ordering is per-room, not global). **Gap-fill contract:** a
 reconnecting or lagging client is served "room X, seq > N" — give me everything after the

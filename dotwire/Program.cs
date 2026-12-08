@@ -252,6 +252,19 @@ builder.Services.AddSingleton<INatsConnection>(sp =>
 });
 builder.Services.AddSingleton<INatsJSContext>(sp =>
     new NatsJSContext(sp.GetRequiredService<INatsConnection>()));
+foreach (var stream in new[] { JetStreamGroupCommitter.Rooms, JetStreamGroupCommitter.AccessLog })
+    builder.Services.AddKeyedSingleton(stream, (sp, _) =>
+    {
+        var connection = sp.GetRequiredService<INatsConnection>();
+        return new JetStreamGroupCommitter(
+            connection,
+            sp.GetRequiredService<INatsJSContext>(),
+            sp.GetRequiredService<DotwireMetrics>(),
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger("Dotwire.Nats.GroupCommit"),
+            sp.GetRequiredService<IOptions<NatsOptions>>().Value.GroupCommit.Enabled,
+            stream,
+            connection.Opts.RequestTimeout);
+    });
 builder.Services.AddSingleton<RoomsStreamCache>();
 
 builder.Services.AddSingleton<RoomHubLifetimeManager>();
@@ -427,12 +440,20 @@ var nats = app.Services.GetRequiredService<IOptions<NatsOptions>>().Value;
 var accessLogOptions = app.Services.GetRequiredService<IOptions<AccessLogOptions>>().Value;
 if (nats.Enabled)
 {
-    await JetStreamProvisioner.ProvisionAsync(
-        app.Services.GetRequiredService<INatsJSContext>(),
-        nats,
-        app.Services.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(JetStreamProvisioner)),
-        webhooks: webhooksOptions,
-        accessLog: accessLogOptions);
+    try
+    {
+        await JetStreamProvisioner.ProvisionAsync(
+            app.Services.GetRequiredService<INatsJSContext>(),
+            nats,
+            app.Services.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(JetStreamProvisioner)),
+            webhooks: webhooksOptions,
+            accessLog: accessLogOptions);
+    }
+    catch (StartupRefusedException ex)
+    {
+        StartupRefusal.Log(bootLoggers, ex.Message);
+        throw;
+    }
 
     try
     {

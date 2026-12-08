@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -10,6 +11,9 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using NATS.Client.Core;
+using NATS.Client.JetStream;
+using NATS.Client.JetStream.Models;
 
 namespace dotwire.Tests;
 
@@ -127,7 +131,14 @@ public static class TestWebhooks
 }
 
 public sealed class RecordingAccessLogPublisher() : AccessLogPublisher(
-    null!,
+    new JetStreamGroupCommitter(
+        null!,
+        null!,
+        TestMetrics.Create().Metrics,
+        Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
+        false,
+        JetStreamGroupCommitter.AccessLog,
+        TimeSpan.FromSeconds(5)),
     Microsoft.Extensions.Options.Options.Create(new Dotwire.Configuration.NatsOptions()),
     Microsoft.Extensions.Options.Options.Create(new Dotwire.Configuration.AccessLogOptions()),
     TestMetrics.Create().Metrics,
@@ -162,5 +173,103 @@ public sealed class RecordingAccessLogPublisher() : AccessLogPublisher(
     {
         lock (Closes)
             Closes.Add(evt);
+    }
+}
+
+public static class JetStreamFakes
+{
+    public static (INatsConnection Nats, INatsJSContext Js, Recorder Recorder) Create()
+    {
+        var recorder = new Recorder();
+        var nats = DispatchProxy.Create<INatsConnection, ConnProxy>();
+        ((ConnProxy)(object)nats).Recorder = recorder;
+        var js = DispatchProxy.Create<INatsJSContext, JsProxy>();
+        ((JsProxy)(object)js).Recorder = recorder;
+        return (nats, js, recorder);
+    }
+
+    public sealed record Sent(string Kind, string Subject, NatsHeaders? Headers, NatsJSPubOpts? Opts)
+    {
+        public string? Header(string key) => Headers is not null && Headers.TryGetValue(key, out var v) ? v.ToString() : null;
+        public bool IsCommit => Kind == "js" && Header("Nats-Batch-Commit") is not null;
+    }
+
+    public sealed class Recorder
+    {
+        private readonly List<Sent> _calls = [];
+        private readonly ConcurrentDictionary<int, TaskCompletionSource<PubAckResponse>> _gates = new();
+        private int _js;
+
+        public Func<Sent, int, CancellationToken, ValueTask<PubAckResponse>> Js;
+        public Func<Sent, ValueTask> Staged = _ => ValueTask.CompletedTask;
+
+        public Recorder() => Js = (_, n, _) => Hold(n);
+
+        public Sent[] Calls
+        {
+            get
+            {
+                lock (_calls)
+                    return _calls.ToArray();
+            }
+        }
+
+        public int JsCalls => Volatile.Read(ref _js);
+
+        public ValueTask<PubAckResponse> Hold(int n) =>
+            new(_gates.GetOrAdd(n, _ => new(TaskCreationOptions.RunContinuationsAsynchronously)).Task);
+
+        public void Release(int n, PubAckResponse ack) =>
+            _gates.GetOrAdd(n, _ => new(TaskCreationOptions.RunContinuationsAsynchronously)).SetResult(ack);
+
+        public async Task WaitForJsCallsAsync(int n)
+        {
+            for (var i = 0; i < 500 && JsCalls < n; i++)
+                await Task.Delay(10, Xunit.TestContext.Current.CancellationToken);
+            Xunit.Assert.True(JsCalls >= n, $"expected {n} js calls, saw {JsCalls}");
+        }
+
+        public ValueTask OnStaged(Sent sent)
+        {
+            lock (_calls)
+                _calls.Add(sent);
+            return Staged(sent);
+        }
+
+        public ValueTask<PubAckResponse> OnJs(Sent sent, CancellationToken token)
+        {
+            int n;
+            lock (_calls)
+            {
+                _calls.Add(sent);
+                n = ++_js;
+            }
+            return Js(sent, n, token);
+        }
+    }
+
+    public class ConnProxy : DispatchProxy
+    {
+        internal object Recorder = null!;
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod!.Name != "PublishAsync" || args![0] is not string subject)
+                throw new NotSupportedException(targetMethod.Name);
+            return ((Recorder)Recorder).OnStaged(new Sent("staged", subject, args.OfType<NatsHeaders>().FirstOrDefault(), null));
+        }
+    }
+
+    public class JsProxy : DispatchProxy
+    {
+        internal object Recorder = null!;
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod!.Name != "PublishAsync")
+                throw new NotSupportedException(targetMethod.Name);
+            var sent = new Sent("js", (string)args![0]!, args.OfType<NatsHeaders>().FirstOrDefault(), args.OfType<NatsJSPubOpts>().FirstOrDefault());
+            return ((Recorder)Recorder).OnJs(sent, args.OfType<CancellationToken>().Last());
+        }
     }
 }

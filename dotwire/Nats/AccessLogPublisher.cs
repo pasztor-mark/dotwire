@@ -6,7 +6,6 @@ using Dotwire.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using NATS.Client.Core;
 using NATS.Client.JetStream;
 
 namespace Dotwire.Nats;
@@ -59,7 +58,7 @@ public sealed class AccessLogUnavailableException : Exception
 }
 
 public class AccessLogPublisher(
-    INatsJSContext js,
+    [FromKeyedServices(JetStreamGroupCommitter.AccessLog)] JetStreamGroupCommitter committer,
     IOptions<NatsOptions> nats,
     IOptions<AccessLogOptions> accessLog,
     DotwireMetrics metrics,
@@ -170,12 +169,11 @@ public class AccessLogPublisher(
     private async Task<bool> TryPublishAsync(AccessEvent evt, string msgId, CancellationToken ct)
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(evt, DotwireJsonContext.Default.AccessEvent);
-        var headers = new NatsHeaders { ["Nats-Msg-Id"] = msgId };
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
         attempt.CancelAfter(PublishTimeout);
         try
         {
-            var ack = await js.PublishAsync<byte[]>(nats.Value.AccessLogSubject, payload, headers: headers, cancellationToken: attempt.Token);
+            var ack = await committer.PublishAsync(nats.Value.AccessLogSubject, payload, msgId, attempt.Token);
             return ack.Error is null || ack.Duplicate;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
