@@ -1,8 +1,13 @@
+using Microsoft.Extensions.Logging.Console;
+
 namespace Dotwire.Configuration;
 
 public static class LogSwitches
 {
-    public static void Apply(ILoggingBuilder logging, DotwireOptions options)
+    public const string AspNetCoreCategory = "Microsoft.AspNetCore";
+    public const string RequestUrlCategory = "Microsoft.AspNetCore.Hosting.Diagnostics";
+
+    public static void Apply(ILoggingBuilder logging, DotwireOptions options, IConfiguration configuration)
     {
         if (options.DisableAllLogging)
         {
@@ -12,10 +17,21 @@ public static class LogSwitches
             return;
         }
 
+        if (configuration[$"Logging:LogLevel:{AspNetCoreCategory}"] is null)
+            logging.AddFilter(AspNetCoreCategory, LogLevel.Warning);
+
+        NeverLogRequestUrls(logging);
+
         if (options.DisableDebugLogging)
         {
             logging.SetMinimumLevel(LogLevel.Warning);
             logging.AddFilter(null, LogLevel.Warning);
         }
+    }
+
+    private static void NeverLogRequestUrls(ILoggingBuilder logging)
+    {
+        logging.AddFilter(RequestUrlCategory, LogLevel.Warning);
+        logging.AddFilter<ConsoleLoggerProvider>(RequestUrlCategory, LogLevel.Warning);
     }
 }

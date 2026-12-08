@@ -14,4 +14,8 @@ public sealed class AuthOptions
     public int ClockSkewSeconds { get; set; } = 30;
 
     public int MaxTokenLifetimeMinutes { get; set; } = 60;
+
+    public string? TicketSecret { get; set; }
+
+    public bool AllowTokenConnects { get; set; }
 }

@@ -11,6 +11,8 @@ public static class PostgresDataSources
 {
     public const string Read = "postgres-read";
     public const string Write = "postgres-write";
+    public const string ProbeRead = "readiness-read";
+    public const string ProbeWrite = "readiness-write";
 
     public static NpgsqlDataSourceBuilder Builder(string connectionString, string name)
     {
@@ -43,7 +45,8 @@ public static class PostgresDataSources
         }
         catch (Exception ex) when (ex is NpgsqlException or OperationCanceledException)
         {
-            logger.LogWarning("Postgres read pool warm-up stopped after {Opened} of {Count} connections: {Message}", held.Count, count, ex.Message);
+            logger.LogWarning("Postgres read pool warm-up stopped after {Opened} of {Count} connections: {Message}",
+                held.Count, count, ex.Message);
         }
         finally
         {
@@ -53,4 +56,15 @@ public static class PostgresDataSources
 
         return held.Count;
     }
+
+    public static NpgsqlDataSource CreateProbe(string connString, string poolName) => 
+        Create(new NpgsqlConnectionStringBuilder(connString)
+            {
+                MinPoolSize = 0,
+                MaxPoolSize = 1,
+                CancellationTimeout = -1,
+                Timeout = 1,
+            }
+            .ConnectionString, poolName
+    );
 }

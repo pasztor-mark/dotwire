@@ -65,6 +65,9 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
     
     private static HubConnection Connect(WebApplicationFactory<Program> app, string token) =>
+        ConnectWith(app, () => TestTickets.Exchange(app, token));
+
+    private static HubConnection ConnectWith(WebApplicationFactory<Program> app, Func<string> ticket) =>
         new HubConnectionBuilder()
             .WithUrl(new Uri(app.Server.BaseAddress, "/hub/rooms"), options =>
             {
@@ -73,7 +76,7 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
                 options.WebSocketFactory = async (context, ct) =>
                 {
                     var ws = app.Server.CreateWebSocketClient();
-                    ws.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {token}";
+                    ws.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {ticket()}";
                     return await ws.ConnectAsync(context.Uri, ct);
                 };
             })
@@ -164,16 +167,19 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
         store.Roles["u1"] = "member";
         var app = OfflineApp.Create(factory, store, b =>
         {
-            b.UseSetting("Dotwire:RateLimits:Read:PermitLimit", "1");
+            b.UseSetting("Dotwire:RateLimits:Read:PermitLimit", "3");
             b.UseSetting("Dotwire:RateLimits:Read:TokensPerPeriod", "1");
             b.UseSetting("Dotwire:RateLimits:Read:PeriodSeconds", "3600");
         });
+        var firstTicket = await TestTickets.ExchangeAsync(app, TestTokens.Mint("u1"), Ct);
+        var secondTicket = await TestTickets.ExchangeAsync(app, TestTokens.Mint("u1"), Ct);
 
-        await using var first = Connect(app, TestTokens.Mint("u1"));
+        await using var first = ConnectWith(app, () => firstTicket);
         await first.StartAsync(Ct);
-        await using var second = Connect(app, TestTokens.Mint("u1"));
+        await using var second = ConnectWith(app, () => secondTicket);
 
-        await Assert.ThrowsAnyAsync<Exception>(() => second.StartAsync(Ct));
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => second.StartAsync(Ct));
+        Assert.Contains("429", ex.ToString());
     }
 
     private WebApplicationFactory<Program> HubSendApp(
@@ -355,7 +361,7 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
         store.MembershipOverride = (_, _, call) => call == 1;
         var app = OfflineApp.Create(factory, store);
         var client = app.CreateClient();
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", TestTokens.Mint("u1"));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await TestTickets.ExchangeAsync(app, TestTokens.Mint("u1"), Ct));
 
         var response = await client.GetAsync($"/rooms/{room}/events", HttpCompletionOption.ResponseHeadersRead, Ct);
 
@@ -377,7 +383,7 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
         using var capture = new MetricCapture(app.Services.GetRequiredService<IMeterFactory>());
 
         var client = app.CreateClient();
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", TestTokens.Mint("u1"));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await TestTickets.ExchangeAsync(app, TestTokens.Mint("u1"), Ct));
         var response = await client.GetAsync($"/rooms/{room}/events", HttpCompletionOption.ResponseHeadersRead, Ct);
 
         Assert.Equal(HttpStatusCode.TooManyRequests, response.StatusCode);

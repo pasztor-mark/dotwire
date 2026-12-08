@@ -176,6 +176,35 @@ public class ComposeFileTests
         Assert.Contains(lines, l => l.StartsWith("# Dotwire__AuthCacheSeconds=0"));
     }
 
+    [Fact]
+    public void EnvExample_ListsConnectTicketKeys()
+    {
+        var lines = File.ReadAllLines(Path.Combine(RepoRoot(), ".env.example"));
+
+        Assert.Contains(lines, l => l.StartsWith("# Auth__TicketSecret="));
+        Assert.Contains(lines, l => l.StartsWith("# Auth__AllowTokenConnects=false"));
+    }
+
+    [Fact]
+    public void MultinodeGateways_RequireTheTicketSecret()
+    {
+        var lines = File.ReadAllLines(Path.Combine(RepoRoot(), "compose.multinode.yaml"));
+        var gateways = lines.Count(l => l.Contains("Dotwire__Role: \"Gateway\""));
+        var required = lines.Count(l => l.Contains("Auth__TicketSecret: \"${Auth__TicketSecret:?"));
+
+        Assert.True(gateways >= 2, "compose.multinode.yaml needs at least two gateways");
+        Assert.Equal(gateways, required);
+    }
+
+    [Fact]
+    public void SingleNode_PassesTicketSettingsThrough()
+    {
+        var text = File.ReadAllText(Path.Combine(RepoRoot(), "compose.yaml"));
+
+        Assert.Contains("Auth__TicketSecret: \"${Auth__TicketSecret:-}\"", text);
+        Assert.Contains("Auth__AllowTokenConnects: \"${Auth__AllowTokenConnects:-false}\"", text);
+    }
+
     private static string RepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

@@ -13,6 +13,18 @@
 
 **[Key highlights](#key-highlights) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Official SDKs](#official-sdks) · [Docs](#docs) · [Contributing](#contributing) · [License](#license)**
 
+## v0.7.2: connect tickets and readiness
+
+Hub and SSE connects use a connect ticket from `POST /realtime/ticket`, not the access token. Raw
+tokens on those connects are refused unless the deprecated switch below is set. Follow
+[UPGRADING.md](UPGRADING.md), v0.7.2. Every node also gets `GET /readyz` for load balancer health checks
+(see [Verify Health](#4-verify-health)).
+
+| Key | Default | What it does |
+|---|---|---|
+| `Auth__TicketSecret` | unset | Base64 of at least 32 random bytes (`openssl rand -base64 32`), the key that seals connect tickets. Required on `Gateway` nodes, which refuse to start without it. On `All` nodes, unset means a random key per process, so tickets work only on that node. Several `All` nodes behind a balancer must share it. |
+| `Auth__AllowTokenConnects` | `false` | Deprecated. `true` accepts a raw access token on hub and SSE connects, in the URL or a header, for clients that cannot request a ticket yet. Removed in v0.8.0. See UPGRADING.md, v0.7.2. |
+
 ## Important! v0.7.0 is a breaking security release
 
 On December 2, 2026, the Office of the National Cyber Director, the NSA and CISA issued a
@@ -160,15 +172,29 @@ echo "Auth__Keys__dev=\"$(awk '{printf "%s\\n",$0}' dev-jwt.pub)\"" >> .env
 docker compose up -d --build
 ```
 
-Omit `--build` to run the published image, `ghcr.io/pasztor-mark/dotwire:<version>` (`linux/amd64` and `linux/arm64`; set `DOTWIRE_VERSION`, default `0.7.1`).
+Omit `--build` to run the published image, `ghcr.io/pasztor-mark/dotwire:<version>` (`linux/amd64` and `linux/arm64`; set `DOTWIRE_VERSION`, default `0.7.2`).
 
-The compose stacks run in `Development` and publish plain HTTP on `127.0.0.1` only. Production runs dotwire's own TLS (see [TLS and post-quantum](#tls-and-post-quantum)); `compose.tls.yaml` is the reference overlay. Before exposing dotwire, set `Cors:AllowedOrigins` and `AllowedHosts` to your real origins and host names, keep `ConnectionStrings:PostgresMigrator` on the migrating node only, and for `compose.multinode.yaml` set `NATS_USER`, `NATS_PASSWORD`, `POSTGRES_REPLICATION_PASSWORD` and `HAPROXY_STATS_PASSWORD` in `.env` (the dev cluster serves the API on `:8080` and the gateways on `:8081`, so clients set `realtimeUrl: http://localhost:8081`). Connection strings in compose `environment:` are visible through `docker inspect`; in production supply them from your secret store instead. Point the host SDKs at an `https` `baseUrl` outside localhost. See ARCHITECTURE.md, "Deployment posture". Existing pre-0.7.0 dev volumes hold PostgreSQL 17 data; see UPGRADING.md, v0.7.0.
+The compose stacks run in `Development` and publish plain HTTP on `127.0.0.1` only. Production runs dotwire's own TLS (see [TLS and post-quantum](#tls-and-post-quantum)); `compose.tls.yaml` is the reference overlay. Before exposing dotwire, set `Cors:AllowedOrigins` and `AllowedHosts` to your real origins and host names, keep `ConnectionStrings:PostgresMigrator` on the migrating node only, and for `compose.multinode.yaml` set `NATS_USER`, `NATS_PASSWORD`, `POSTGRES_REPLICATION_PASSWORD`, `HAPROXY_STATS_PASSWORD` and `Auth__TicketSecret` in `.env` (the dev cluster serves the API on `:8080` and the gateways on `:8081`, so clients set `realtimeUrl: http://localhost:8081`). Connection strings in compose `environment:` are visible through `docker inspect`; in production supply them from your secret store instead. Point the host SDKs at an `https` `baseUrl` outside localhost. See ARCHITECTURE.md, "Deployment posture". Existing pre-0.7.0 dev volumes hold PostgreSQL 17 data; see UPGRADING.md, v0.7.0.
 
 ### 4. Verify Health
 ```bash
 curl http://localhost:8080/healthz
 # Response: 200 OK
+curl -i http://localhost:8080/readyz
+# Response: 200 once the node can serve requests, 503 otherwise
 ```
+
+`/healthz` is liveness: it answers `200` whenever the process is up. `/readyz` is readiness: `200`
+only when the Postgres read pool, the write pool (`All`/`Api` nodes) and NATS (when enabled) all
+answered within the last 6 s, otherwise `503`. Both have an empty body and no rate limit, and
+`/readyz` sends `Cache-Control: no-store`. The reason a node is not ready goes to its log only
+(`Readiness: not ready (postgres-write: TimeoutException)`). `/readyz` does no I/O per request: a
+background loop runs the checks every 2 s on two dedicated one-connection pools, so add 1 Postgres
+connection per gateway node and 2 per `All`/`Api` node to your `max_connections` budget. The Docker
+`HEALTHCHECK` stays on `/healthz`, because failing liveness on a Postgres outage would restart
+healthy containers. Point your load balancer's health check at `/readyz` instead. A shared Postgres
+outage takes every node out of rotation at once, so new requests get the balancer's `503` while
+open WebSockets stay connected.
 
 ### 5. Seed Test Room & Users
 ```bash
@@ -251,7 +277,7 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the conventions to follow, how to
 
 dotwire assumes RSA is broken and treats elliptic curves the same way, treats lattice schemes as unproven, and so uses ML-KEM only inside the hybrid TLS key exchange; tokens, webhooks and stored data rest on SHA-2 and AES alone ([COMPLIANCE.md, "Post-quantum posture"](COMPLIANCE.md#post-quantum-posture)).
 
-* **Tokens** are SLH-DSA signatures (`SLH-DSA-SHA2-256s` by default, `-128s` for L7 edges), verified against inline public keys only. A 256s token is about 40 KB, so hosts cache tokens and members send over the hub. See [AUTH.md](AUTH.md).
+* **Tokens** are SLH-DSA signatures (`SLH-DSA-SHA2-256s` by default, `-128s` for L7 edges), verified against inline public keys only. A 256s token is about 40 KB, so hosts cache tokens, and clients trade a token for a 30-second connect ticket before each hub or SSE connect. See [AUTH.md](AUTH.md).
 * **TLS** is terminated by dotwire itself, TLS 1.3 with `X25519MLKEM768` only, on every connection it accepts or makes. Configure the certificate on the Kestrel endpoint (`Kestrel__Endpoints__Https__Certificate__Path` / `__KeyPath`, ECDSA P-384 recommended) so a renewed certificate reloads without a restart.
 * **Production guard:** outside `Development`, startup refuses without `SslMode=VerifyFull` Postgres, `tls://` NATS, `https` webhooks and an HTTPS endpoint, with plain HTTP only on loopback. **PostgreSQL 18+** with `ssl_groups = 'X25519MLKEM768'` is required; managed Postgres without it is unsupported.
 * **Proxies** must be TCP passthrough. Multinode routes by SNI hostname, and clients set `realtimeUrl` to the gateway hostname. See [ARCHITECTURE.md, "Deployment posture"](ARCHITECTURE.md).
@@ -280,7 +306,7 @@ Pick the row that matches your expected traffic; no benchmarking is needed. Defa
 | **1,000+ concurrent REST clients** | Batching on, plus a larger `Maximum Pool Size` on `PostgresRead` (e.g. `200`, *untested*) with Postgres `max_connections` above all pools combined. | The cache, unless you accept delayed revocation (next row). |
 | **Read-heavy, can accept delayed revocation** | `Dotwire__AuthCacheSeconds` of `1` to `5`. A revoked user can keep REST access for up to that many seconds if a broadcast is lost. The node's NATS user must be allowed to subscribe to `room.*.ephemeral.revoked`. | Off unless you accept that window. |
 | **Load testing** | Raise `Dotwire__RateLimits__Send__PermitLimit` (and `TokensPerPeriod`) so the per-user limit is not what you measure. `Dotwire__DisableAllLogging=true` for peak numbers only. | Production runs keep rate limits on. |
-| **Beyond one node (sustained above ~7k messages/s, or ~100k+ connections)** | `Dotwire__Role=Gateway` on socket nodes, `Api` on REST/admin nodes, each role on its own hostname behind a TCP-passthrough proxy that routes by SNI; clients set `realtimeUrl` to the gateway hostname. Gateways hold no migrator credentials, run one read-pool query per hub send, and need outbound access to the webhook URLs. Point the read pool at the primary or a synchronous replica if demotions must apply at once. | Batching and cache stay per-node and off unless needed; the cache runs on `All` and `Api` nodes only. |
+| **Beyond one node (sustained above ~7k messages/s, or ~100k+ connections)** | `Dotwire__Role=Gateway` on socket nodes, `Api` on REST/admin nodes, each role on its own hostname behind a TCP-passthrough proxy that routes by SNI; clients set `realtimeUrl` to the gateway hostname. `Auth__TicketSecret` (`openssl rand -base64 32`) is required on every gateway, with the same value on all of them. Gateways hold no migrator credentials, run one read-pool query per hub send, and need outbound access to the webhook URLs. Point the read pool at the primary or a synchronous replica if demotions must apply at once. | Batching and cache stay per-node and off unless needed; the cache runs on `All` and `Api` nodes only. |
 | **Compliance-strict** | `Dotwire__Retention__MessagesDays` (manage it here or through the admin API, not both). `Dotwire__Encryption__AllowLegacyEnvelopes=false` on new installs, or once no legacy rows remain. Archive `audit_checkpoints` off the database. | `RateLimits__Enabled=true`, auth cache off, encryption keys per [COMPLIANCE.md](COMPLIANCE.md). |
 | **Compliance: write-once or minimum keep** | `Dotwire__Compliance__AllowChanges=false` (redaction and erasure never change a message) and/or `Dotwire__Compliance__MinimumKeepDays` set to the period your counsel confirms. Placing a hold pauses retention, so set retention with holds in mind. | Erasure mode `anonymize` (the default) and the other keys in "Compliance settings" below. |
 | **Long-lived history, disk-bound** | `Dotwire__Compression__AfterDays=7`. Compresses chunks older than 7 days. It is opt-in and needs TimescaleDB 2.11 or later with the Timescale License (the `timescale/timescaledb` image). Apache-only builds, such as Azure Database for PostgreSQL, log a warning and stay uncompressed. Expect heavy I/O on the first policy run, which compresses the whole eligible backlog. `AfterDays * 24` must exceed `Nats:RoomsMaxAgeHours` (48 by default, so at least 3 days), or startup fails. Set `Dotwire__Retention__MessagesDays` too if history needs a bound. | Compression off (the default). Setting `0` only stops compressing new chunks; decompress old ones by hand. |
@@ -312,7 +338,7 @@ Keep these at their defaults in every scenario: `Nats__RoomsSubjectFilter`, NATS
 ## Performance notes
 
 * **REST auth batching is opt-in.** `Dotwire__AuthBatching__Enabled` (default `false`) groups concurrent REST room-authorization lookups into one query, with at most `Dotwire__AuthBatching__MaxInFlight` (default `2`) queries in flight per node. Requests are grouped only when they have to wait for a free slot, so a small limit batches more and a large limit rarely batches at all. A local test showed no difference at light load and clear gains at 128 to 1024 concurrent requests (about +44%, +63% and +38% throughput with a limit of 16). Turn it on from about 100 concurrent REST clients upward (see "Recommended settings by scenario"). Raise `MaxInFlight` (8 to 16, untested guidance) if lookups are slow, for example a database on another network.
-* **Logging costs CPU under load.** `Dotwire__DisableDebugLogging=true` drops Trace, Debug and Information logs; `Dotwire__DisableAllLogging=true` turns all logging off.
+* **Logging costs CPU under load.** `Dotwire__DisableDebugLogging=true` drops Trace, Debug and Information logs; `Dotwire__DisableAllLogging=true` turns all logging off. ASP.NET Core's own categories default to `Warning` (set `Logging__LogLevel__Microsoft.AspNetCore` to change that), and the per-request log line is never written, because it would carry the `access_token` query value.
 
 ## Metrics
 
@@ -338,7 +364,9 @@ Instruments (meter `Dotwire`):
 | `dotwire.access_log.unavailable` | Counter<long> | `{event}` | `event` (`opened`, `read`) | `AccessLogPublisher.RecordAsync` failures: a subscribe, SSE open or history page refused because its event could not be recorded |
 | `dotwire.access_log.close_dropped` | Counter<long> | `{event}` | `reason` (`queue_full`, `publish_failed`) | `AccessLogPublisher` close pump: a `live.closed` that was not recorded. The window then ends at its token's `expires_at` |
 | `dotwire.access_log.malformed` | Counter<long> | `{event}` | none | `AccessLogWriterService`: a stream message that failed to parse or validate. It is counted and acked, not stored |
-| `dotwire.rejections` | Counter<long> | `{rejection}` | `transport` (`hub`, `rest`, `sse`), `reason` (`rate_limited`, `too_many_connections`, `busy`), `operation` (`connect`, `subscribe`, `unsubscribe`, `send`, `audit_verify`) | sites that bypass the rate-limit middleware: `RoomHub.OnConnectedAsync`, `RoomHub.Send`, `HubRateLimitFilter.InvokeMethodAsync`, `SendRateLimitFilter` (REST send when `HubSend:Enabled=true`), the SSE connection cap in `Events`, the full-verify gate in `Audit` |
+| `dotwire.rejections` | Counter<long> | `{rejection}` | `transport` (`hub`, `rest`, `sse`), `reason` (`rate_limited`, `too_many_connections`, `busy`, `token_connect_refused`, `ticket_invalid`, `ticket_expired`, `ticket_replayed`, `ticket_store_full`), `operation` (`connect`, `subscribe`, `unsubscribe`, `send`, `audit_verify`) | sites that bypass the rate-limit middleware: `RoomHub.OnConnectedAsync`, `RoomHub.Send`, `HubRateLimitFilter.InvokeMethodAsync`, `SendRateLimitFilter` (REST send when `HubSend:Enabled=true`), the SSE connection cap in `Events`, the full-verify gate in `Audit`, and the hub and SSE connect authentication (`token_connect_refused` and the `ticket_*` reasons). The `ticket_*` refusals also write at most one Warning a minute with a count per reason; `ticket_invalid` on multinode usually means `Auth__TicketSecret` differs between gateways |
+| `dotwire.messages.undecryptable` | Counter<long> | `{message}` | `surface` (`history`, `sse_replay`, `dsar_export`) | A stored message whose encryption key id is not configured, returned as a placeholder (`content: null`, `undecryptable: true`) instead of its content. Above zero means a key that still protects stored messages is missing |
+| `dotwire.auth.connects` | Counter<long> | `{connection}` | `transport` (`hub`, `sse`), `credential` (`ticket`, `token`) | JWT bearer events: a hub or SSE connect that authenticated with a connect ticket, or with a raw access token that validated while `Auth:AllowTokenConnects=true`. When `token` stays at 0, the switch can be turned off |
 | `dotwire.sse.active_connections` | ObservableGauge<long> | `{connection}` | none | `RoomInterestManager`: sum of `_sseChannels` per-room counts |
 | `dotwire.webhook.presend.results` | Counter<long> | `{call}` | `outcome` (`allowed`, `allowed_with_rewrite`, `rejected`, `unavailable`, `failed_open`) | `PresendWebhookClient.EvaluateAsync` / `Unavailable` |
 | `dotwire.webhook.postsend.dropped` | Counter<long> | `{event}` | `reason` (`queue_bytes`, `queue_full`, `max_attempts`) | `PostSendWebhookService` |

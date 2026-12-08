@@ -13,8 +13,11 @@ public sealed record MessageEvent : RoomEvent
     public required ulong Seq { get; init; }
     public required string SenderId { get; init; }
     public required DateTimeOffset Time { get; init; }
-    public required string Content { get; init; }
+    /// <summary>The message text, or <c>null</c> when <see cref="Undecryptable"/> is set.</summary>
+    public required string? Content { get; init; }
     public required bool Replayed { get; init; }
+    /// <summary>The stored message exists but its encryption key is not configured on the server, so its content cannot be read.</summary>
+    public bool Undecryptable { get; init; }
 }
 
 /// <summary>A message was physically redacted; drop it locally.</summary>

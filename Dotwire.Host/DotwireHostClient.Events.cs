@@ -17,9 +17,7 @@ public sealed partial class DotwireHostClient
     {
         options ??= new StreamOptions();
         ulong? lastSeq = options.AfterSeq;
-        var role = _roleCache.TryGetValue(asUserId, out var cached) && cached.ExpiresAt > DateTimeOffset.UtcNow
-            ? cached.Role
-            : "member";
+        var role = CachedRoleOrMember(asUserId);
         var backoff = TimeSpan.FromSeconds(1);
 
         while (true)
@@ -115,6 +113,36 @@ public sealed partial class DotwireHostClient
         }
     }
 
+    public async Task<string> CreateConnectTicketAsync(string userId, string? role = null, CancellationToken ct = default) =>
+        await RequestTicketAsync(MintMemberCallToken(userId, role ?? CachedRoleOrMember(userId)), ct);
+
+    private async Task<string> RequestTicketAsync(string token, CancellationToken ct)
+    {
+        const string path = "/realtime/ticket";
+        var target = _options.RealtimeUrl is { } realtime ? new Uri(realtime, path).ToString() : path;
+        var response = await SendAsync(HttpMethod.Post, target, token, DotwireHostJsonContext.Default.ConnectTicketResponseDto, ct);
+        if (string.IsNullOrEmpty(response.Ticket))
+            throw new DotwireApiException(HttpMethod.Post, path, HttpStatusCode.OK, "empty_response");
+        return response.Ticket;
+    }
+
+    private async Task<string> TicketOrTokenAsync(string token, CancellationToken ct)
+    {
+        try
+        {
+            return await RequestTicketAsync(token, ct);
+        }
+        catch (DotwireApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return token;
+        }
+    }
+
+    private string CachedRoleOrMember(string userId) =>
+        _roleCache.TryGetValue(userId, out var cached) && cached.ExpiresAt > DateTimeOffset.UtcNow
+            ? cached.Role
+            : "member";
+
     private static bool IsTerminal(Exception ex) =>
         ex is DotwireApiException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound };
 
@@ -141,14 +169,17 @@ public sealed partial class DotwireHostClient
     {
         var path = $"/rooms/{roomId}/events";
         var role = startRole;
+        var roleRetried = false;
+        var ticketRetried = false;
 
-        for (var attempt = 0; attempt < 2; attempt++)
+        while (true)
         {
             var token = MintMemberCallToken(userId, role);
+            var credential = await TicketOrTokenAsync(token, ct);
             using var request = new HttpRequestMessage(HttpMethod.Get, _options.RealtimeUrl is { } realtime
                 ? new Uri(realtime, path)
                 : new Uri(path, UriKind.Relative));
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
             if (afterSeq.HasValue)
                 request.Headers.TryAddWithoutValidation("Last-Event-ID", afterSeq.Value.ToString());
 
@@ -156,9 +187,11 @@ public sealed partial class DotwireHostClient
             if (response.IsSuccessStatusCode)
                 return (response, role);
 
-            if (response.StatusCode == HttpStatusCode.Forbidden && attempt == 0 && role == "member")
+            response.Dispose();
+
+            if (response.StatusCode == HttpStatusCode.Forbidden && !roleRetried && role == "member")
             {
-                response.Dispose();
+                roleRetried = true;
                 var resolved = await GetUserRoleAsync(userId, ct);
                 if (resolved is null)
                     throw new DotwireApiException(HttpMethod.Get, path, HttpStatusCode.Forbidden);
@@ -168,11 +201,14 @@ public sealed partial class DotwireHostClient
                 continue;
             }
 
-            response.Dispose();
+            if (response.StatusCode == HttpStatusCode.Unauthorized && !ticketRetried && credential != token)
+            {
+                ticketRetried = true;
+                continue;
+            }
+
             throw new DotwireApiException(HttpMethod.Get, path, response.StatusCode);
         }
-
-        throw new DotwireApiException(HttpMethod.Get, path, HttpStatusCode.Forbidden);
     }
 
     private static RoomEvent? ParseEvent(Guid roomId, string eventName, string json) => eventName switch
@@ -197,6 +233,7 @@ public sealed partial class DotwireHostClient
             Time = payload.Time,
             Content = payload.Content,
             Replayed = payload.Replayed,
+            Undecryptable = payload.Undecryptable,
         };
     }
 

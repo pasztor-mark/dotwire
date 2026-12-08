@@ -84,6 +84,25 @@ public class ServerUnitSecurityTests
     {
         Assert.Equal(expected, TokenRules.AcceptsQueryToken(method, new PathString(path)));
     }
+
+    [Theory]
+    [InlineData("GET", "/rooms/0b6a3c7e-2f8d-4f5b-9a51-3a9d1c2e4f60/events", true)]
+    [InlineData("GET", "/Rooms/0B6A3C7E-2F8D-4F5B-9A51-3A9D1C2E4F60/Events", true)]
+    [InlineData("GET", "/ROOMS/0b6a3c7e-2f8d-4f5b-9a51-3a9d1c2e4f60/EVENTS", true)]
+    [InlineData("GET", "/rooms/0b6a3c7e2f8d4f5b9a513a9d1c2e4f60/events", true)]
+    [InlineData("GET", "/rooms/0b6a3c7e-2f8d-4f5b-9a51-3a9d1c2e4f60/events/", true)]
+    [InlineData("GET", "/hub/rooms", true)]
+    [InlineData("POST", "/hub/rooms/negotiate", true)]
+    [InlineData("GET", "/Hub/Rooms", true)]
+    [InlineData("POST", "/rooms/0b6a3c7e-2f8d-4f5b-9a51-3a9d1c2e4f60/events", false)]
+    [InlineData("GET", "/rooms/not-a-guid/events", false)]
+    [InlineData("GET", "/rooms/0b6a3c7e-2f8d-4f5b-9a51-3a9d1c2e4f60/messages", false)]
+    [InlineData("GET", "/admin/rooms/0b6a3c7e-2f8d-4f5b-9a51-3a9d1c2e4f60/members/events", false)]
+    [InlineData("POST", "/realtime/ticket", false)]
+    public void TokenRules_ConnectRoutesMatchRouting(string method, string path, bool expected)
+    {
+        Assert.Equal(expected, TokenRules.IsConnectRoute(method, new PathString(path)));
+    }
     [Theory]
     [InlineData("https://hooks.example/presend", false, true, false)]
     [InlineData("http://localhost:9000/presend", false, true, false)]

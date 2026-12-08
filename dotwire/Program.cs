@@ -4,6 +4,7 @@ using Dotwire.Auth;
 using Dotwire.Configuration;
 using Dotwire.Crypto;
 using Dotwire.Data;
+using Dotwire.Readiness;
 using Dotwire.Nats;
 using Dotwire.Realtime;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -43,7 +44,7 @@ builder.Services.AddSingleton<MessageCipher>();
 
 var dotwireOptions = builder.Configuration.GetSection(DotwireOptions.SectionName).Get<DotwireOptions>() ??
                      new DotwireOptions();
-LogSwitches.Apply(builder.Logging, dotwireOptions);
+LogSwitches.Apply(builder.Logging, dotwireOptions, builder.Configuration);
 Telemetry.Apply(builder.Services, dotwireOptions, builder.Configuration["OTEL_SERVICE_NAME"]);
 builder.WebHost.ConfigureKestrel(k => { k.Limits.MaxRequestBodySize = dotwireOptions.MaxRequestBodyBytes; k.Limits.MaxRequestLineSize = 64 * 1024; k.Limits.MaxRequestHeadersTotalSize = 64 * 1024; k.Limits.Http2.MaxRequestHeaderFieldSize = 64 * 1024; });
 builder.WebHost.UseSockets(o => o.Backlog = 65535);
@@ -51,7 +52,7 @@ builder.WebHost.UseSockets(o => o.Backlog = 65535);
 var bootLoggers = LoggerFactory.Create(b =>
 {
     b.AddConsole();
-    LogSwitches.Apply(b, dotwireOptions);
+    LogSwitches.Apply(b, dotwireOptions, builder.Configuration);
 });
 var authOptions = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
 var keyRing = StartupRefusal.Guard(bootLoggers, () =>
@@ -59,6 +60,7 @@ var keyRing = StartupRefusal.Guard(bootLoggers, () =>
     SigningKeyRing.RejectRemovedSettings(builder.Configuration.GetSection(AuthOptions.SectionName));
     return new SigningKeyRing(authOptions);
 });
+var ticketSecret = StartupRefusal.Guard(bootLoggers, () => TicketSecretRules.Resolve(authOptions, dotwireOptions.Role));
 
 var webhooksOptions = builder.Configuration.GetSection(WebhooksOptions.SectionName).Get<WebhooksOptions>() ?? new WebhooksOptions();
 var natsOptions = builder.Configuration.GetSection(NatsOptions.SectionName).Get<NatsOptions>() ?? new NatsOptions();
@@ -102,27 +104,58 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
         {
             OnMessageReceived = context =>
             {
-                var request = context.HttpContext.Request;
-                var accessToken = request.Query["access_token"];
-                if (!string.IsNullOrEmpty(accessToken) &&
-                    string.IsNullOrEmpty(request.Headers.Authorization) &&
-                    TokenRules.AcceptsQueryToken(request.Method, request.Path))
+                var services = context.HttpContext.RequestServices;
+                var outcome = ConnectCredentials.Apply(context, authOptions, services.GetRequiredService<ConnectTickets>());
+                var transport = ConnectCredentials.TransportOf(context.HttpContext.Request.Path);
+                var metrics = services.GetRequiredService<DotwireMetrics>();
+                switch (outcome)
                 {
-                    context.Token = accessToken;
+                    case ConnectCredentialOutcome.TicketAccepted:
+                        metrics.Connect(transport, "ticket");
+                        break;
+                    case ConnectCredentialOutcome.TokenRefused:
+                        metrics.Rejection(transport, "token_connect_refused", "connect");
+                        services.GetRequiredService<ConnectCredentialLog>().TokenRefused();
+                        break;
+                    case ConnectCredentialOutcome.TicketInvalid:
+                    case ConnectCredentialOutcome.TicketExpired:
+                    case ConnectCredentialOutcome.TicketReplayed:
+                    case ConnectCredentialOutcome.TicketStoreFull:
+                        metrics.Rejection(transport, outcome switch
+                        {
+                            ConnectCredentialOutcome.TicketExpired => "ticket_expired",
+                            ConnectCredentialOutcome.TicketReplayed => "ticket_replayed",
+                            ConnectCredentialOutcome.TicketStoreFull => "ticket_store_full",
+                            _ => "ticket_invalid",
+                        }, "connect");
+                        services.GetRequiredService<ConnectCredentialLog>().TicketRefused(outcome);
+                        break;
                 }
-
                 return Task.CompletedTask;
             },
             OnTokenValidated = context =>
             {
                 var failure = TokenRules.Validate(context.Principal, authOptions, DateTimeOffset.UtcNow);
                 if (failure is not null)
+                {
                     context.Fail(failure);
+                    return Task.CompletedTask;
+                }
+                var request = context.HttpContext.Request;
+                if (TokenRules.IsConnectRoute(request.Method, request.Path))
+                {
+                    var services = context.HttpContext.RequestServices;
+                    services.GetRequiredService<DotwireMetrics>().Connect(ConnectCredentials.TransportOf(request.Path), "token");
+                    services.GetRequiredService<ConnectCredentialLog>().TokenAccepted();
+                }
                 return Task.CompletedTask;
             },
         };
     });
 builder.Services.AddAuthorization();
+builder.Services.TryAddSingleton(TimeProvider.System);
+builder.Services.AddSingleton(sp => new ConnectTickets(ticketSecret, sp.GetRequiredService<TimeProvider>(), authOptions.ClockSkewSeconds));
+builder.Services.AddSingleton<ConnectCredentialLog>();
 
 var corsSettings = builder.Configuration.GetSection(CorsSettings.SectionName).Get<CorsSettings>() ?? new CorsSettings();
 builder.Services.AddCors(options =>
@@ -188,6 +221,16 @@ builder.Services.AddKeyedSingleton<NpgsqlDataSource>(PostgresDataSources.Read,
 builder.Services.AddKeyedSingleton<NpgsqlDataSource>(PostgresDataSources.Write,
     (sp, _) => PostgresDataSources.Create(
         RequireConnectionString(sp.GetRequiredService<IConfiguration>(), "PostgresWrite"), "write"));
+
+builder.Services.AddKeyedSingleton<NpgsqlDataSource>(PostgresDataSources.ProbeRead,
+    (sp, _) => PostgresDataSources.CreateProbe(
+        RequireConnectionString(sp.GetRequiredService<IConfiguration>(), "PostgresRead"),
+        PostgresDataSources.ProbeRead));
+builder.Services.AddKeyedSingleton<NpgsqlDataSource>(PostgresDataSources.ProbeWrite,
+    (sp, _) => PostgresDataSources.CreateProbe(
+        RequireConnectionString(sp.GetRequiredService<IConfiguration>(), "PostgresWrite"),
+        PostgresDataSources.ProbeWrite));
+
 builder.Services.AddSingleton<IAccessStore, PostgresAccessStore>();
 if (dotwireOptions.AuthBatching.Enabled)
     builder.Services.AddSingleton<AccessLookupBatcher>();
@@ -255,6 +298,12 @@ if (nodeRole is NodeRole.All or NodeRole.Api)
 if (nodeRole is NodeRole.All or NodeRole.Gateway)
     builder.Services.AddHostedService<MembershipSweeper>();
 
+builder.Services.AddSingleton<ReadinessState>();
+builder.Services.AddHostedService(sp => new ReadinessService(
+    sp.GetRequiredService<ReadinessState>(),
+    ReadinessChecks.Build(sp),
+    sp.GetRequiredService<ILogger<ReadinessService>>()));
+
 var app = builder.Build();
 
 if (!string.IsNullOrEmpty(webhooksOptions.PostSend.Url) && string.IsNullOrEmpty(webhooksOptions.Erasure.Url))
@@ -267,6 +316,10 @@ if (dotwireOptions.MembershipSweepSeconds == 0 && authOptions.MaxTokenLifetimeMi
 
 if (dotwireOptions.AuthCacheSeconds > 0 && !app.Services.GetRequiredService<IOptions<NatsOptions>>().Value.Enabled)
     app.Logger.LogWarning("Dotwire:AuthCacheSeconds is set but NATS is disabled; the auth cache stays off.");
+
+if (nodeRole is NodeRole.All && TicketSecretRules.IsNodeLocal(authOptions))
+    app.Logger.LogInformation(
+        "Auth:TicketSecret is not set; connect tickets are valid on this node only. Set it on every node when more than one serves connections.");
 
 var complianceOptions = app.Services.GetRequiredService<IOptions<ComplianceOptions>>().Value;
 app.Logger.LogInformation(
@@ -306,10 +359,16 @@ if (nodeRole is NodeRole.All or NodeRole.Gateway)
         options.Transports = HttpTransportType.WebSockets;
         options.CloseOnAuthenticationExpiration = true;
     }).RequireRateLimiting("read");
+    Tickets.MapTicketEndpoint(app);
     Events.MapEventEndpoints(app);
 }
 
 app.MapGet("/healthz", () => Results.Ok()).DisableRateLimiting();
+app.MapGet("/readyz", (ReadinessState readiness, HttpContext context) =>
+{
+    context.Response.Headers.CacheControl = "no-store";
+    return readiness.IsReady ? Results.Ok() : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+}).DisableRateLimiting();
 
 var postgres = app.Services.GetRequiredService<IOptions<PostgresOptions>>().Value;
 try

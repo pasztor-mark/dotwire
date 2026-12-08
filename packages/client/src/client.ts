@@ -6,7 +6,7 @@ import {
   IHttpConnectionOptions,
   LogLevel
 } from '@microsoft/signalr';
-import { isHubSendUnavailable, toDotwireClientError, toDotwireHubError } from './errors.js';
+import { DotwireClientError, isHubSendUnavailable, toDotwireClientError, toDotwireHubError } from './errors.js';
 import { BoundedSeqSet } from './seq-set.js';
 import { DotwireRoomHandle } from './room.js';
 import { TokenManager } from './token.js';
@@ -30,7 +30,8 @@ interface WireHistoryMessage {
   seq: number;
   time: string;
   senderId: string;
-  content: string;
+  content: string | null;
+  undecryptable?: boolean;
 }
 
 interface WireHistoryResponse {
@@ -63,6 +64,7 @@ export class DotwireClient {
   private readonly activeRoomHandles = new Set<DotwireRoomHandle>();
   private unloadListener: (() => void) | null = null;
   private pendingConnect: Promise<void> | null = null;
+  private warnedNoTickets = false;
 
   constructor(public readonly options: DotwireClientOptions) {
     if (!options.tokenUrl && !options.getAccessToken) {
@@ -88,7 +90,7 @@ export class DotwireClient {
   private buildConnection(): HubConnection {
         const url = `${this.realtimeUrl}${this.hubPath}`;
     const httpOptions: IHttpConnectionOptions = {
-      accessTokenFactory: () => this.getToken()
+      accessTokenFactory: () => this.requestConnectTicket()
     };
 
     if ((this.options.transport ?? 'websockets') === 'websockets') {
@@ -112,6 +114,45 @@ export class DotwireClient {
     connection.serverTimeoutInMilliseconds = this.options.serverTimeoutMs ?? 90000;
     connection.keepAliveIntervalInMilliseconds = this.options.keepAliveIntervalMs ?? 15000;
     return connection;
+  }
+
+  private async requestConnectTicket(): Promise<string> {
+    const token = await this.getToken();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.options.requestTimeoutMs ?? 15000);
+    try {
+      const response = await fetch(`${this.realtimeUrl}/realtime/ticket`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal
+      });
+
+      if (response.status === 404) {
+        if (!this.warnedNoTickets) {
+          this.warnedNoTickets = true;
+          console.warn('dotwire: this server does not support connect tickets, so the access token was sent with the connection request. Upgrade the server to 0.7.2 or later.');
+        }
+        return token;
+      }
+
+      if (!response.ok) {
+        throw await toDotwireClientError(response);
+      }
+
+      const body: unknown = await response.json().catch(() => undefined);
+      const ticket = body && typeof body === 'object' ? (body as { ticket?: unknown }).ticket : undefined;
+      if (typeof ticket !== 'string' || ticket === '') {
+        throw new DotwireClientError({
+          status: response.status,
+          kind: 'Unknown',
+          code: 'invalid_ticket_response',
+          reason: 'dotwire: the connect ticket response did not contain a ticket.'
+        });
+      }
+      return ticket;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private registerHubHandlers(): void {
@@ -424,7 +465,8 @@ export class DotwireClient {
         seq: m.seq,
         senderId: m.senderId,
         time: m.time,
-        content: m.content
+        content: m.content ?? '',
+        ...(m.undecryptable ? { undecryptable: true } : {})
       }));
 
       return { messages, hasMore: body.hasMore };

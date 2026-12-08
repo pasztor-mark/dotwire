@@ -127,6 +127,22 @@ public class ComposeIntegrationTests : IClassFixture<WebApplicationFactory<Progr
     }
 
     [Fact]
+    public async Task Readyz_Is200_OnceChecksPassAgainstLiveDeps()
+    {
+        var client = _factory.CreateClient();
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        HttpStatusCode status;
+        do
+        {
+            status = (await client.GetAsync("/readyz", TestContext.Current.CancellationToken)).StatusCode;
+            if (status == HttpStatusCode.OK) break;
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+        } while (DateTime.UtcNow < deadline);
+
+        Assert.Equal(HttpStatusCode.OK, status);
+    }
+
+    [Fact]
     public async Task ReadPoolWarmup_OpensMinPoolSizeBackends()
     {
         var appPassword = Environment.GetEnvironmentVariable("POSTGRES_APP_PASSWORD")!;
@@ -373,10 +389,10 @@ public class ComposeIntegrationTests : IClassFixture<WebApplicationFactory<Progr
                 options.WebSocketFactory = async (context, ct) =>
                 {
                     var wsClient = _factory.Server.CreateWebSocketClient();
-                    wsClient.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {token}";
+                    wsClient.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {TestTickets.Exchange(_factory, token)}";
                     return await wsClient.ConnectAsync(context.Uri, ct);
                 };
-                options.AccessTokenProvider = () => Task.FromResult<string?>(token);
+                options.AccessTokenProvider = async () => await TestTickets.ExchangeAsync(_factory, token);
             })
             .Build();
     }
@@ -1160,7 +1176,7 @@ public class ComposeIntegrationTests : IClassFixture<WebApplicationFactory<Progr
 
         var disabledFactory = _factory.WithWebHostBuilder(b => b.UseSetting("Dotwire:Sse:Enabled", "false"));
         var client = disabledFactory.CreateClient();
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", TestTokens.Mint(sub));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await TestTickets.ExchangeAsync(disabledFactory, TestTokens.Mint(sub), TestContext.Current.CancellationToken));
 
         var response = await client.GetAsync($"/rooms/{roomId}/events", TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
@@ -1201,7 +1217,7 @@ public class ComposeIntegrationTests : IClassFixture<WebApplicationFactory<Progr
         }
 
         using var sseRequest = new HttpRequestMessage(HttpMethod.Get, $"/rooms/{roomId}/events?afterSeq=0");
-        sseRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", TestTokens.Mint(sub));
+        sseRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await TestTickets.ExchangeAsync(_factory, TestTokens.Mint(sub), TestContext.Current.CancellationToken));
         using var sseResponse = await client.SendAsync(sseRequest, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.OK, sseResponse.StatusCode);
         await using var stream = await sseResponse.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
@@ -1258,7 +1274,7 @@ public class ComposeIntegrationTests : IClassFixture<WebApplicationFactory<Progr
         var client = Client(TestTokens.Mint(member));
 
         using var sseRequest = new HttpRequestMessage(HttpMethod.Get, $"/rooms/{roomId}/events");
-        sseRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", TestTokens.Mint(member));
+        sseRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await TestTickets.ExchangeAsync(_factory, TestTokens.Mint(member), TestContext.Current.CancellationToken));
         using var sseResponse = await client.SendAsync(sseRequest, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
         await using var stream = await sseResponse.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
 

@@ -91,6 +91,7 @@ public static partial class Admin
             IAccessStore accessStore,
             MessageCipher cipher,
             AuditPublisher auditPublisher,
+            DotwireMetrics metrics,
             ILoggerFactory loggerFactory,
             HttpContext http) =>
         {
@@ -157,7 +158,8 @@ public static partial class Admin
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        logger.LogError("Failed to decrypt message {Seq} in room {RoomId} during DSAR export: {Error}", seq, roomId, ex.Message);
+                        logger.LogError("Failed to decrypt message {Seq} in room {RoomId} (key {KeyId}) during DSAR export: {ErrorType}", seq, roomId, keyId, ex.GetType().Name);
+                        metrics.Undecryptable("dsar_export");
                         writer.WriteNull("content");
                         writer.WriteBoolean("undecryptable", true);
                     }

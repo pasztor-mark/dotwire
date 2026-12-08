@@ -4,7 +4,11 @@ For coding agents adding dotwire to an application, see the [SDK integration gui
 
 Full documentation: [https://dotwire.dev/docs](https://dotwire.dev/docs)
 
-Official Node.js & TypeScript Host SDK for **dotwire**, providing JWT token minting, room provisioning, user role management, and system messaging without direct database access.
+Official Node.js & TypeScript Host SDK for **dotwire**, the compliance-first, self-hosted chat backend. It mints
+post-quantum SLH-DSA (FIPS 205) access tokens and drives room provisioning, roles, system messages and the
+compliance surface (audit trail, legal holds, retention, redaction, account erasure, DSAR export and the
+access log) without direct database access. Every admin and compliance action lands in a hash-chained,
+tamper-evident audit log you can verify from this SDK. dotwire is compliance-ready, not certified: it gives you the technical controls, and certification attaches to your deployment ([COMPLIANCE.md](https://github.com/pasztor-mark/dotwire/blob/main/COMPLIANCE.md)).
 
 [![npm version](https://img.shields.io/npm/v/@dotwire/host.svg)](https://www.npmjs.com/package/@dotwire/host)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](https://github.com/pasztor-mark/dotwire)
@@ -15,6 +19,7 @@ Official Node.js & TypeScript Host SDK for **dotwire**, providing JWT token mint
 - **Zero Raw SQL:** Manage user roles and room memberships via dotwire's built-in Admin API without requiring direct PostgreSQL connections (`pg`).
 - **Scoped Room Handles:** High-level `host.room(roomId)` abstraction for provisioning and administration.
 - **Automated System & Bot Messages:** Send verified announcements and notifications into any room.
+- **Compliance APIs:** Audit read and chain verification, legal holds, retention, redaction, account erasure, DSAR export and the access log, all in the free Apache-2.0 build.
 - **Server-Side Message Ingestion:** Fetch paginated message history directly in backend services.
 
 ---
@@ -313,7 +318,7 @@ await host.exportRoomHistory(roomId, 'host-export', (line) => out.write(line + '
 writes the checkpoints, and returns `{ count, lastId, lastHash }`, which lets the next run resume. Every
 page emits an `audit.read` event. `exportRoomHistory` reads as `asUserId`, so that user must be a room
 member. Add a dedicated export member first (audited as `member.added`, and visible to participants),
-and remove it afterwards.
+and remove it afterwards. A message whose encryption key id is no longer configured on the server is written as a placeholder with `content: null` and `undecryptable: true`, so the export never skips a row silently.
 
 A `409` surfaces as `DotwireApiError { kind: 'Conflict' }`, with codes such as `legal_hold`,
 `minimum_keep`, `changes_not_allowed`, `erasure_open` and `self_erasure`.
@@ -322,12 +327,35 @@ For room streams, `streamRoomEvents` yields `{ type: 'erased', roomId, mode, seq
 page. It carries no user id. `anonymize` means the listed senders are now `dotwire:erased`, and `delete`
 means the listed messages are gone.
 
+## Connect tickets
+
+`streamRoomEvents` authenticates with a connect ticket automatically: before every connect attempt
+it posts the user's token to `POST /realtime/ticket` and opens the stream with the returned
+single-use ticket (valid 30 s), so the long-lived stream never carries the token. A server older
+than 0.7.2 answers `404`, and only then does the stream fall back to sending the token. Any other
+ticket failure (`401`, `429`, `5xx`) fails the attempt without sending the token. With `autoResume`
+(the default), a `429` or `5xx` on the ticket request or the stream is retried with backoff (1 s,
+capped at 30 s), and a `401`, `403` or `404` rejects the stream with that `DotwireApiError`. A `401`
+on the stream itself, after a ticket was sent (for example during an `Auth__TicketSecret` rotation),
+is retried once with a fresh ticket; a second `401` rejects the stream.
+
+To hand a ticket to a client yourself (for example a browser opening the hub or an `EventSource`),
+call `createConnectTicket`:
+
+```ts
+const ticket = await host.createConnectTicket('user-42');
+```
+
+`role` defaults to the cached role for that user, else `member`. The request goes to
+`realtimeUrl` when set, otherwise to `baseUrl`. Any non-success status, `404` included, throws
+`DotwireApiError`. Request a fresh ticket for every connect: each one opens one connection.
+
 ## Multinode (`realtimeUrl`)
 
 When gateways and API nodes have separate hostnames (the TLS reference routes `rt.<domain>` to
 gateways and `api.<domain>` to API nodes by SNI), set `realtimeUrl` to the gateway hostname.
-Only the SSE stream (`streamRoomEvents`) uses it; every REST call stays on `baseUrl`. Unset, it
-falls back to `baseUrl`.
+Only the SSE stream (`streamRoomEvents`) and `createConnectTicket` use it; every other REST call
+stays on `baseUrl`. Unset, it falls back to `baseUrl`.
 
 ```ts
 const host = new DotwireHostClient({
@@ -394,6 +422,7 @@ in 0.7.0. To receive webhooks without this SDK, implement the envelope from ARCH
 | `sendAsUser(roomId, userId, content, options?)` | `Promise<SendMessageResult>` | Sends as a room member; `options.idempotencyKey` becomes the `Idempotency-Key` header. |
 | `sendSystemMessage(roomId, content, options?)` | `Promise<SendMessageResult>` | Sends a host announcement to a room. |
 | `getMessages(roomId, options)` | `Promise<RoomHistoryResponse>` | Queries history as `options.asUserId`. |
+| `createConnectTicket(userId, { role? })` | `Promise<string>` | Exchanges the user's token at `POST /realtime/ticket` for a single-use 30 s connect ticket. Throws `DotwireApiError` on any non-2xx, `404` included. |
 | `handlePresendWebhook(request)` / `handlePostSendWebhook(request)` | `Promise<Response>` | Opens and handles dotwire's sealed webhook call-outs; the presend reply is sealed. Requires `webhookSecret`. |
 | `handlePresendWebhookBody(body, { timestamp })` / `handlePostSendWebhookBody(body, { timestamp })` | `Promise<WebhookResult>` | Express-style variant: `body` is the raw `Uint8Array`, `timestamp` the `X-Dotwire-Timestamp` header. Returns `{ status, contentType, body }`; write all three. |
 | `getComplianceSettings()` | `Promise<ComplianceSettings>` | Reads `allowChanges`, `minimumKeepDays`, `erasureMode`, `activeHolds`, `retentionPaused`, `accessLogEnabled` and `accessLogRetentionDays`. |

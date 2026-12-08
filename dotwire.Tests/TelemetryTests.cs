@@ -196,7 +196,11 @@ public class TelemetryTests(WebApplicationFactory<Program> factory) : IClassFixt
     [Fact]
     public void Poller_NotRegisteredOnGateway()
     {
-        var app = OfflineApp.Create(factory, configure: b => b.UseSetting("Dotwire:Role", "Gateway"));
+        var app = OfflineApp.Create(factory, configure: b =>
+        {
+            b.UseSetting("Dotwire:Role", "Gateway");
+            b.UseSetting("Auth:TicketSecret", TestTickets.Secret);
+        });
         Assert.DoesNotContain(app.Services.GetServices<IHostedService>(), s => s is Dotwire.Nats.JetStreamMetricsPoller);
     }
 

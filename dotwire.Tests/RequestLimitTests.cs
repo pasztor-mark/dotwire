@@ -28,7 +28,11 @@ public class RequestLimitTests(WebApplicationFactory<Program> factory) : IClassF
     public async Task A256sToken_InTheAccessTokenQuery_ConnectsTheHub()
     {
         var (publicPem, privatePem) = SlhDsaTestKeys.Generate(SlhDsaKeys.Sha2_256s);
-        var app = OfflineApp.Create(factory, configure: b => b.UseSetting("Auth:Keys:k256", publicPem));
+        var app = OfflineApp.Create(factory, configure: b =>
+        {
+            b.UseSetting("Auth:Keys:k256", publicPem);
+            b.UseSetting("Auth:AllowTokenConnects", "true");
+        });
         var token = TestTokens.Mint("u1", privateKeyPem: privatePem, kid: "k256");
         Assert.True(token.Length > 39_000);
 

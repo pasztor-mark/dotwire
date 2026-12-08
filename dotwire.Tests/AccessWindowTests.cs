@@ -224,7 +224,7 @@ public class AccessWindowTests(WebApplicationFactory<Program> factory) : IClassF
                 options.WebSocketFactory = async (context, ct) =>
                 {
                     var ws = app.Server.CreateWebSocketClient();
-                    ws.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {token}";
+                    ws.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {TestTickets.Exchange(app, token)}";
                     return await ws.ConnectAsync(context.Uri, ct);
                 };
             })
@@ -297,7 +297,7 @@ public class AccessWindowTests(WebApplicationFactory<Program> factory) : IClassF
     {
         var (app, _, log, room) = HubApp();
         var client = app.CreateClient();
-        client.DefaultRequestHeaders.Authorization = new("Bearer", TestTokens.Mint("u1", actor: "svc"));
+        client.DefaultRequestHeaders.Authorization = new("Bearer", await TestTickets.ExchangeAsync(app, TestTokens.Mint("u1", actor: "svc"), Ct));
 
         using var response = await client.SendAsync(new HttpRequestMessage(HttpMethod.Get, $"/rooms/{room}/events"), HttpCompletionOption.ResponseHeadersRead, Ct);
 
@@ -314,7 +314,7 @@ public class AccessWindowTests(WebApplicationFactory<Program> factory) : IClassF
         var (app, store, log, room) = HubApp();
         store.MembershipOverride = (_, _, call) => call == 1;
         var client = app.CreateClient();
-        client.DefaultRequestHeaders.Authorization = new("Bearer", TestTokens.Mint("u1"));
+        client.DefaultRequestHeaders.Authorization = new("Bearer", await TestTickets.ExchangeAsync(app, TestTokens.Mint("u1"), Ct));
 
         using var response = await client.SendAsync(new HttpRequestMessage(HttpMethod.Get, $"/rooms/{room}/events"), HttpCompletionOption.ResponseHeadersRead, Ct);
 

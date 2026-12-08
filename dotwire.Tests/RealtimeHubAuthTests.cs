@@ -96,12 +96,12 @@ public class RealtimeHubAuthTests : IClassFixture<WebApplicationFactory<Program>
                 {
                     var wsClient = factory.Server.CreateWebSocketClient();
                     if (token is not null)
-                        wsClient.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {token}";
+                        wsClient.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {TestTickets.Exchange(factory, token)}";
                     return await wsClient.ConnectAsync(context.Uri, ct);
                 };
                 if (token is not null)
                 {
-                    options.AccessTokenProvider = () => Task.FromResult<string?>(token);
+                    options.AccessTokenProvider = async () => await TestTickets.ExchangeAsync(factory, token);
                 }
             })
             .Build();

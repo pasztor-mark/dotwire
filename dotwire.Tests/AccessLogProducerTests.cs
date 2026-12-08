@@ -219,6 +219,8 @@ public sealed class AccessLogProducerTests : IAsyncDisposable
     private async Task<HttpResponseMessage> OpenSseAsync(HttpClient client, string query = "")
     {
         var request = new HttpRequestMessage(HttpMethod.Get, $"/rooms/{_room}/events{query}");
+        request.Headers.Authorization = new AuthenticationHeaderValue(
+            "Bearer", await TestTickets.ExchangeAsync(_factory, client.DefaultRequestHeaders.Authorization!.Parameter!, Ct));
         return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, Ct);
     }
 
@@ -310,6 +312,64 @@ public sealed class AccessLogProducerTests : IAsyncDisposable
         Assert.Equal(AccessEvents.Opened, open.Event);
         Assert.Equal(AccessEvents.Sse, open.Via);
         Assert.NotNull(open.WindowId);
+    }
+
+    private async Task SeedUndecryptableAsync(long seq)
+    {
+        await using var conn = new NpgsqlConnection(_ownerConnectionString);
+        await conn.OpenAsync(Ct);
+        await using var cmd = new NpgsqlCommand(
+            "INSERT INTO messages (room_id, time, seq, sender_id, key_id, content) VALUES ($1, now(), $2, $3, 'retired', $4)", conn);
+        cmd.Parameters.AddWithValue(_room);
+        cmd.Parameters.AddWithValue(seq);
+        cmd.Parameters.AddWithValue(_user);
+        cmd.Parameters.AddWithValue(RandomNumberGenerator.GetBytes(64));
+        await cmd.ExecuteNonQueryAsync(Ct);
+    }
+
+    [Fact]
+    public async Task History_UndecryptableRow_IsReturnedAsAPlaceholder()
+    {
+        await SeedMessagesAsync(2);
+        await SeedUndecryptableAsync(3);
+
+        var json = await Client().GetStringAsync($"/rooms/{_room}/messages?afterSeq=0&limit=10", Ct);
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        var messages = doc.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+
+        Assert.Equal(3, messages.Length);
+        Assert.False(messages[0].TryGetProperty("undecryptable", out _));
+        Assert.Equal("m1", messages[0].GetProperty("content").GetString());
+        Assert.Equal(3UL, messages[2].GetProperty("seq").GetUInt64());
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, messages[2].GetProperty("content").ValueKind);
+        Assert.True(messages[2].GetProperty("undecryptable").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Sse_ReplayUndecryptableRow_IsSentAsAPlaceholder()
+    {
+        await SeedMessagesAsync(1);
+        await SeedUndecryptableAsync(2);
+        using var response = await OpenSseAsync(Client(), "?afterSeq=0");
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(20));
+
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(Ct), Encoding.UTF8);
+        var data = new List<string>();
+        while (data.Count < 2)
+        {
+            var line = await reader.ReadLineAsync(cts.Token);
+            if (line is null) break;
+            if (line.StartsWith("data: ", StringComparison.Ordinal) && line.Contains("\"seq\""))
+                data.Add(line["data: ".Length..]);
+        }
+
+        Assert.Equal(2, data.Count);
+        Assert.DoesNotContain("undecryptable", data[0]);
+        using var doc = System.Text.Json.JsonDocument.Parse(data[1]);
+        Assert.Equal(2UL, doc.RootElement.GetProperty("seq").GetUInt64());
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, doc.RootElement.GetProperty("content").ValueKind);
+        Assert.True(doc.RootElement.GetProperty("undecryptable").GetBoolean());
     }
 
     [Fact]

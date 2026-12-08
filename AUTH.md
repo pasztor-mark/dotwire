@@ -79,13 +79,28 @@ tokens (refreshed a minute before expiry, at most 1024 cached actor tokens). Tok
 mints for its browsers must be cached by the host as well; `@dotwire/client`'s token manager
 already caches on the browser side.
 
-**Transport:** send the token in the `Authorization: Bearer` header. The only exception is the
-browser WebSocket upgrade, which cannot carry headers: `?access_token=` is accepted only on
-`GET /hub/rooms` and `GET /rooms/{uuid}/events`, and only when no `Authorization` header is
-present. A token crosses the wire once per connection, not once per message, because members
-send over the open hub connection by default. Tokens in URLs end up in proxy logs, so keep
-their TTL short; dotwire's own OpenTelemetry traces never record `access_token` (README,
-"Tracing").
+**Transport:** the access token travels only in the `Authorization: Bearer` header, unless
+`Auth:AllowTokenConnects=true` lets a hub or SSE connect carry it (below). REST routes take it
+there as before, and `POST /realtime/ticket` exchanges it for a connect ticket. Hub and SSE
+connects never carry the token, only a ticket: the endpoint answers `200` with
+`{ "ticket": "dwt1.…" }`, and the client sends the ticket in the `Authorization: Bearer` header or,
+for the browser WebSocket upgrade (which cannot carry headers), in `?access_token=`; the hub takes
+it on an HTTP/1.1 `GET` upgrade and on an HTTP/2 extended `CONNECT` (RFC 8441). A ticket is
+redeemable for 30 seconds plus `Auth:ClockSkewSeconds` after it is issued (60 seconds with the
+default skew of 30), or until the token's expiry plus that skew if that is sooner. It opens one
+connection, is bound to nothing but the token's claims and expiry, and is sealed with AES-256-GCM
+under a key derived with HKDF-SHA256 from `Auth:TicketSecret`. A ticket is refused on every other
+route, including REST and the ticket endpoint itself. Single use is
+enforced per node: on multinode a replay that reaches a different gateway within the lifetime is
+accepted. An access token on a hub or SSE connect is refused with `401`, whether it arrives in the
+URL or in a header, unless `Auth:AllowTokenConnects=true`. That switch is deprecated, and the
+raw-token path is removed in v0.8.0. A connection opened with a ticket still closes when its token
+expires. The authorization pipeline order is unchanged. A token crosses the wire once per connect
+(in its ticket request) and once per REST call, not once per hub message, because members send over
+the open hub connection by default. A ticket in a URL can reach proxy logs, but it is useful there
+for 30 seconds plus the clock skew at most, and for one connection only. dotwire's own OpenTelemetry traces never record `access_token` (README,
+"Tracing"), and its logs never include request URLs: the ASP.NET Core request log
+(`Microsoft.AspNetCore.Hosting.Diagnostics`) stays at `Warning` whatever `Logging:LogLevel` says.
 
 ## Key exchange & rotation
 
@@ -396,14 +411,13 @@ signing input works.
 - **The `alg` is bound to the key.** A token's `alg` must equal the variant of the key its `kid`
   selects, so a key is never checked against a parameter set it wasn't generated for, and there
   is no algorithm a token can name to change how dotwire verifies it.
-- **Transport consequences of 40 KB tokens.** A 256s token is about 40 KB, and browsers can only
-  carry it in the WebSocket URL (`?access_token=`). That exceeds the URL limits of L7 edges
-  (Cloudflare's is 16 KB; AWS ALB and nginx `http` mode are also too small), so with 256s keys
-  every proxy in front of dotwire must be TCP passthrough. Current desktop browsers have no
-  practical WebSocket URL limit, and `@dotwire/client` on Node has been tested with 256s tokens
-  directly and through HAProxy; **desktop and mobile browsers have not been tested yet**. If a
-  browser or proxy in your path rejects the URL, use 128s keys (about 11 KB), which fit an edge
-  whose URL limit is at least 16 KB, at the cost of that edge seeing plaintext.
+- **Transport consequences of 40 KB tokens.** A 256s token is about 40 KB. Hub and SSE connects
+  carry a connect ticket of about 230 characters instead, so the token never reaches a WebSocket
+  URL and is not held for the life of a connection. It travels once per ticket request, in the
+  `Authorization` header of `POST /realtime/ticket`, and that request still needs a proxy that
+  allows a 40 KB header: with 256s keys every proxy in front of dotwire must be TCP passthrough
+  (ARCHITECTURE.md, "Deployment posture"). If an edge in your path rejects that request, use 128s
+  keys (about 11 KB), at the cost of that edge seeing plaintext.
 
 ## The two key systems (do not confuse them)
 

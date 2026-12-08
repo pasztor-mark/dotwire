@@ -22,6 +22,7 @@ public sealed class DotwireMetrics
     private readonly Counter<long> _accessLogCloseDropped;
     private readonly Counter<long> _accessLogMalformed;
     private readonly Counter<long> _rejections;
+    private readonly Counter<long> _undecryptable;
     private readonly Counter<long> _presend;
     private readonly Counter<long> _postsendDropped;
     private readonly Counter<long> _erasureFailed;
@@ -30,6 +31,7 @@ public sealed class DotwireMetrics
     private readonly Histogram<double> _publishDuration;
     private readonly Histogram<double> _fanoutLag;
     private readonly Counter<long> _authCache;
+    private readonly Counter<long> _connects;
     private readonly Histogram<double> _authLookupDuration;
     private readonly Histogram<int> _authBatchSize;
 
@@ -46,6 +48,7 @@ public sealed class DotwireMetrics
         _accessLogCloseDropped = _meter.CreateCounter<long>("dotwire.access_log.close_dropped", "{event}");
         _accessLogMalformed = _meter.CreateCounter<long>("dotwire.access_log.malformed", "{event}");
         _rejections = _meter.CreateCounter<long>("dotwire.rejections", "{rejection}");
+        _undecryptable = _meter.CreateCounter<long>("dotwire.messages.undecryptable", "{message}");
         _presend = _meter.CreateCounter<long>("dotwire.webhook.presend.results", "{call}");
         _postsendDropped = _meter.CreateCounter<long>("dotwire.webhook.postsend.dropped", "{event}");
         _erasureFailed = _meter.CreateCounter<long>("dotwire.webhook.erasure.failed", "{attempt}");
@@ -54,6 +57,7 @@ public sealed class DotwireMetrics
         _publishDuration = _meter.CreateHistogram("dotwire.jetstream.publish.duration", "s", null, null, LatencyBuckets);
         _fanoutLag = _meter.CreateHistogram("dotwire.fanout.lag", "s", null, null, LatencyBuckets);
         _authCache = _meter.CreateCounter<long>("dotwire.auth.cache.lookups", "{lookup}");
+        _connects = _meter.CreateCounter<long>("dotwire.auth.connects", "{connection}");
         _authLookupDuration = _meter.CreateHistogram("dotwire.auth.lookup.duration", "s", null, null, LatencyBuckets);
         _authBatchSize = _meter.CreateHistogram("dotwire.auth.batch.size", "{lookup}", null, null,
             new InstrumentAdvice<int> { HistogramBucketBoundaries = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512] });
@@ -91,9 +95,18 @@ public sealed class DotwireMetrics
     public void AuthLookup(string path, TimeSpan elapsed) =>
         _authLookupDuration.Record(elapsed.TotalSeconds, new KeyValuePair<string, object?>("path", path));
 
+    public void Connect(string transport, string credential) =>
+        _connects.Add(
+            1,
+            new KeyValuePair<string, object?>("transport", transport),
+            new KeyValuePair<string, object?>("credential", credential));
+
     public void AuthBatch(int size) => _authBatchSize.Record(size);
 
     public void AuditUnavailable() => _auditUnavailable.Add(1);
+
+    public void Undecryptable(string surface) =>
+        _undecryptable.Add(1, new KeyValuePair<string, object?>("surface", surface));
 
     public void Rejection(string transport, string reason, string operation) =>
         _rejections.Add(

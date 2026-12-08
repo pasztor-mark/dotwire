@@ -119,7 +119,10 @@ interface RawFetchOptions {
   signal?: AbortSignal;
   /** When false, no `AbortSignal.timeout` is applied - used for the long-lived SSE GET. */
   timeout?: boolean;
+  connectTicket?: boolean;
 }
+
+const TICKET_PATH = '/realtime/ticket';
 
 /** Lazily mints a token and re-mints it once fewer than a minute of life remains. */
 class CachedToken {
@@ -429,6 +432,13 @@ export class DotwireHostClient {
     }
   }
 
+  async createConnectTicket(userId: string, options: { role?: DotwireRole } = {}): Promise<string> {
+    const role = options.role ?? this.roleCache.get(userId) ?? 'member';
+    const res = await this.requestConnectTicket(await this.memberToken(userId, role));
+    await this.throwIfError(res, 'POST', TICKET_PATH);
+    return this.readTicket(res);
+  }
+
   /** Parses SSE from `GET /rooms/{roomId}/events`, reconnecting on drop when `autoResume` (default true). */
   streamRoomEvents(roomId: string, options: StreamRoomEventsOptions): AsyncIterable<RoomEvent> {
     return this.streamRoomEventsGenerator(roomId, options);
@@ -456,18 +466,18 @@ export class DotwireHostClient {
           signal,
 
           baseUrl: this.realtimeUrl,
-          timeout: false
+          timeout: false,
+          connectTicket: true
         });
+        if (!response.ok) {
+          await this.throwIfError(response, 'GET', `/rooms/${room}/events`);
+        }
       } catch (err) {
         if (signal?.aborted || isAbortError(err)) return;
-        if (!autoResume) throw err;
+        if (!autoResume || isTerminalStreamError(err)) throw err;
         await delay(jitter(backoffMs), signal).catch(() => undefined);
         backoffMs = Math.min(backoffMs * 2, maxBackoffMs);
         continue;
-      }
-
-      if (!response.ok) {
-        await this.throwIfError(response, 'GET', `/rooms/${room}/events`);
       }
       backoffMs = 1000;
       if (!response.body) return;
@@ -850,7 +860,12 @@ export class DotwireHostClient {
 
     const attempt = async (role: DotwireRole): Promise<Response> => {
       const token = await this.memberToken(userId, role);
-      return this.rawFetch(method, path, { ...opts, token });
+      if (!opts.connectTicket) return this.rawFetch(method, path, { ...opts, token });
+      const credential = await this.ticketOrToken(token, opts.signal);
+      const res = await this.rawFetch(method, path, { ...opts, token: credential });
+      if (res.status !== 401 || credential === token) return res;
+      await res.body?.cancel();
+      return this.rawFetch(method, path, { ...opts, token: await this.ticketOrToken(token, opts.signal) });
     };
 
     let res = await attempt(firstRole);
@@ -862,6 +877,26 @@ export class DotwireHostClient {
     }
     return res;
   }
+  private requestConnectTicket(token: string, signal?: AbortSignal): Promise<Response> {
+    return this.rawFetch('POST', TICKET_PATH, { baseUrl: this.realtimeUrl, token, signal });
+  }
+
+  private async ticketOrToken(token: string, signal?: AbortSignal): Promise<string> {
+    const res = await this.requestConnectTicket(token, signal);
+    if (res.status === 404) {
+      await res.body?.cancel();
+      return token;
+    }
+    await this.throwIfError(res, 'POST', TICKET_PATH);
+    return this.readTicket(res);
+  }
+
+  private async readTicket(res: Response): Promise<string> {
+    const body = (await res.json().catch(() => undefined)) as { ticket?: unknown } | undefined;
+    if (typeof body?.ticket === 'string' && body.ticket.length > 0) return body.ticket;
+    throw new DotwireApiError({ status: res.status, kind: 'Unknown', code: 'invalid_ticket_response', method: 'POST', path: TICKET_PATH });
+  }
+
   private memberToken(userId: string, role: DotwireRole): Promise<string> {
     const actor = this.adminUserId;
     const key = JSON.stringify([userId, role, actor]);
@@ -924,6 +959,10 @@ export class DotwireHostClient {
       path
     });
   }
+}
+
+function isTerminalStreamError(err: unknown): boolean {
+  return err instanceof DotwireApiError && (err.status === 401 || err.status === 403 || err.status === 404);
 }
 
 const UNAUTHORIZED: WebhookResult = { status: 401, contentType: 'application/json', body: Buffer.from('{}') };

@@ -63,7 +63,7 @@ public static class WebhookEnvelope
         Encoding.ASCII.GetBytes(
             $"dotwire-webhook-v1-reply\n{timestamp.ToString(CultureInfo.InvariantCulture)}\n{Base64Url.EncodeToString(requestSalt)}");
 
-    private static byte[] Seal(byte[] secret, ReadOnlySpan<byte> info, byte[] aad, ReadOnlySpan<byte> plaintext)
+    internal static byte[] Seal(byte[] secret, ReadOnlySpan<byte> info, byte[] aad, ReadOnlySpan<byte> plaintext)
     {
         var envelope = new byte[1 + SaltSize + plaintext.Length + TagSize];
         envelope[0] = Version;
@@ -90,7 +90,7 @@ public static class WebhookEnvelope
         return envelope;
     }
 
-    private static byte[]? Open(byte[] secret, ReadOnlySpan<byte> info, byte[] aad, ReadOnlySpan<byte> envelope)
+    internal static byte[]? Open(byte[] secret, ReadOnlySpan<byte> info, byte[] aad, ReadOnlySpan<byte> envelope)
     {
         if (envelope.Length < 1 + SaltSize + TagSize || envelope[0] != Version)
             return null;

@@ -89,10 +89,10 @@ public class RealtimeLoadTests : IClassFixture<WebApplicationFactory<Program>>
                 options.WebSocketFactory = async (context, ct) =>
                 {
                     var wsClient = _factory.Server.CreateWebSocketClient();
-                    wsClient.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {token}";
+                    wsClient.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {TestTickets.Exchange(_factory, token)}";
                     return await wsClient.ConnectAsync(context.Uri, ct);
                 };
-                options.AccessTokenProvider = () => Task.FromResult<string?>(token);
+                options.AccessTokenProvider = async () => await TestTickets.ExchangeAsync(_factory, token);
             })
             .Build();
     }

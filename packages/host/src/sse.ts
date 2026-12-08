@@ -107,8 +107,11 @@ export function toRoomEvent(raw: RawSseEvent): RoomEvent | null {
       const senderId = str(d.senderId);
       const time = str(d.time);
       const content = str(d.content);
-      if (seq === null || senderId === null || time === null || content === null) return null;
-      return { type: 'message', roomId, seq, senderId, time, content, replayed: d.replayed === true };
+      const undecryptable = d.undecryptable === true;
+      if (seq === null || senderId === null || time === null || (content === null && !undecryptable)) return null;
+      return undecryptable
+        ? { type: 'message', roomId, seq, senderId, time, content: null, replayed: d.replayed === true, undecryptable: true }
+        : { type: 'message', roomId, seq, senderId, time, content: content as string, replayed: d.replayed === true };
     }
     case 'retracted': {
       const seq = seqOf(d.seq);

@@ -31,7 +31,9 @@ public sealed record TypingNotification(Guid RoomId, string UserId, bool IsTypin
 
 public sealed record PresenceDelta(Guid RoomId, string[] Joined, string[] Left);
 
-public sealed record HistoryMessage(ulong Seq, DateTimeOffset Time, string SenderId, string Content);
+public sealed record HistoryMessage(
+    ulong Seq, DateTimeOffset Time, string SenderId, string? Content,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Undecryptable = false);
 
 public sealed record RoomHistoryResponse(Guid RoomId, HistoryMessage[] Messages, bool HasMore);
 
@@ -173,7 +175,9 @@ public sealed record ErasureNotice(
     ErasedMessageRef[]? Messages = null);
 
 /// <summary>SSE `message`-event payload (spec §3.9). `Replayed` is omitted (false) for live delivery.</summary>
-public sealed record SseMessagePayload(Guid RoomId, ulong Seq, string SenderId, DateTimeOffset Time, string Content, bool Replayed);
+public sealed record SseMessagePayload(
+    Guid RoomId, ulong Seq, string SenderId, DateTimeOffset Time, string? Content, bool Replayed,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Undecryptable = false);
 
 /// <summary>SSE `revoked`-event payload (spec §3.9).</summary>
 public sealed record SseRevokedPayload(Guid RoomId);
@@ -231,6 +235,8 @@ public sealed record SseRevokedPayload(Guid RoomId);
 [JsonSerializable(typeof(ErasureStatus))]
 [JsonSerializable(typeof(ErasureStatus[]))]
 [JsonSerializable(typeof(AccessEvent))]
+[JsonSerializable(typeof(ConnectTicketClaims))]
+[JsonSerializable(typeof(ConnectTicketResponse))]
 public partial class DotwireJsonContext : JsonSerializerContext;
 
 public static class Messages
@@ -274,6 +280,7 @@ public static class Messages
             IOptions<NatsOptions> natsOptions,
             HttpContext http,
             AccessLogPublisher accessLog,
+            DotwireMetrics metrics,
             ILoggerFactory loggerFactory) =>
         {
             if (!Guid.TryParse(roomId, out var roomGuid))
@@ -302,7 +309,9 @@ public static class Messages
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    logger.LogError("Failed to decrypt message {Seq} in room {RoomId}: {Error}", row.Seq, roomGuid, ex.Message);
+                    logger.LogError("Failed to decrypt message {Seq} in room {RoomId} (key {KeyId}): {ErrorType}", row.Seq, roomGuid, row.KeyId, ex.GetType().Name);
+                    metrics.Undecryptable("history");
+                    messages.Add(new HistoryMessage(row.Seq, row.Time, row.SenderId, null, Undecryptable: true));
                 }
             }
 

@@ -43,7 +43,7 @@ public class LogSwitchesTests
             .AddLogging(b =>
             {
                 b.AddConfiguration(config.GetSection("Logging"));
-                LogSwitches.Apply(b, new DotwireOptions { DisableDebugLogging = disableDebug, DisableAllLogging = disableAll });
+                LogSwitches.Apply(b, new DotwireOptions { DisableDebugLogging = disableDebug, DisableAllLogging = disableAll }, config);
                 b.AddProvider(new CaptureProvider(seen));
             })
             .BuildServiceProvider();
@@ -80,6 +80,50 @@ public class LogSwitchesTests
     public void DisableAllLogging_WinsOverDisableDebugLogging()
     {
         Assert.Empty(Emit(true, true));
+    }
+
+    private static bool Enabled(string category, LogLevel level, params (string Key, string Value)[] settings)
+    {
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(settings.ToDictionary(s => s.Key, s => (string?)s.Value))
+            .Build();
+        using var provider = new ServiceCollection()
+            .AddLogging(b =>
+            {
+                b.AddConfiguration(config.GetSection("Logging"));
+                b.AddConsole();
+                LogSwitches.Apply(b, new DotwireOptions(), config);
+            })
+            .BuildServiceProvider();
+
+        return provider.GetRequiredService<ILoggerFactory>().CreateLogger(category).IsEnabled(level);
+    }
+
+    [Fact]
+    public void AspNetCore_DefaultsToWarning_WhenNotConfigured()
+    {
+        Assert.False(Enabled("Microsoft.AspNetCore.Routing.EndpointMiddleware", LogLevel.Information));
+        Assert.True(Enabled("Microsoft.AspNetCore.Routing.EndpointMiddleware", LogLevel.Warning));
+        Assert.True(Enabled("Dotwire.Test", LogLevel.Information));
+    }
+
+    [Fact]
+    public void AspNetCore_ConfiguredLevelWins()
+    {
+        Assert.True(Enabled("Microsoft.AspNetCore.Routing.EndpointMiddleware", LogLevel.Information,
+            ("Logging:LogLevel:Microsoft.AspNetCore", "Information")));
+    }
+
+    [Theory]
+    [InlineData("Logging:LogLevel:Default", "Trace")]
+    [InlineData("Logging:LogLevel:Microsoft.AspNetCore", "Information")]
+    [InlineData("Logging:LogLevel:Microsoft.AspNetCore.Hosting.Diagnostics", "Information")]
+    [InlineData("Logging:Console:LogLevel:Default", "Trace")]
+    [InlineData("Logging:Console:LogLevel:Microsoft.AspNetCore.Hosting.Diagnostics", "Information")]
+    public void RequestUrlLogs_StayOff_WhateverIsConfigured(string key, string value)
+    {
+        Assert.False(Enabled(LogSwitches.RequestUrlCategory, LogLevel.Information, (key, value)));
+        Assert.True(Enabled(LogSwitches.RequestUrlCategory, LogLevel.Warning, (key, value)));
     }
 
     [Fact]

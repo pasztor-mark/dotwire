@@ -80,3 +80,24 @@ test('TokenManager does not cache a token without exp forever', async (t) => {
     Date.now = realNow;
   }
 });
+
+test('getHistory keeps an undecryptable message as an empty, flagged placeholder', async (t) => {
+  const { client } = createTestClient();
+  t.mock.method(globalThis, 'fetch', async () =>
+    jsonResponse({
+      roomId: ROOM_ID,
+      messages: [
+        { seq: 1, time: 't', senderId: 'a', content: 'hi' },
+        { seq: 2, time: 't', senderId: 'a', content: null, undecryptable: true }
+      ],
+      hasMore: false
+    })
+  );
+
+  const { messages } = await client.getHistory(ROOM_ID);
+
+  assert.deepEqual(messages, [
+    { roomId: ROOM_ID, seq: 1, senderId: 'a', time: 't', content: 'hi' },
+    { roomId: ROOM_ID, seq: 2, senderId: 'a', time: 't', content: '', undecryptable: true }
+  ]);
+});

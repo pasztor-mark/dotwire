@@ -7,7 +7,9 @@ namespace Dotwire.Host;
 /// <summary>The send ack. Seq is the JetStream ordering token; it is what a later redaction targets.</summary>
 public sealed record SendMessageResult(ulong Seq, DateTimeOffset Time);
 
-public sealed record HistoryMessage(ulong Seq, DateTimeOffset Time, string SenderId, string Content);
+public sealed record HistoryMessage(
+    ulong Seq, DateTimeOffset Time, string SenderId, string? Content,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Undecryptable = false);
 
 public sealed record RoomHistory(Guid RoomId, IReadOnlyList<HistoryMessage> Messages, bool HasMore);
 
@@ -256,7 +258,7 @@ internal sealed record AuditCheckpointsResponseDto(AuditCheckpoint[] Checkpoints
 internal sealed record AuditCheckpointLineDto(AuditCheckpoint Checkpoint);
 
 /// <summary>SSE `message`-event payload (mirrors the server's SseMessagePayload).</summary>
-internal sealed record SseMessagePayloadDto(Guid RoomId, ulong Seq, string SenderId, DateTimeOffset Time, string Content, bool Replayed);
+internal sealed record SseMessagePayloadDto(Guid RoomId, ulong Seq, string SenderId, DateTimeOffset Time, string? Content, bool Replayed, bool Undecryptable = false);
 
 /// <summary>SSE `revoked`-event payload.</summary>
 internal sealed record SseRevokedPayloadDto(Guid RoomId);
@@ -271,6 +273,8 @@ internal sealed record PresenceDeltaDto(Guid RoomId, string[] Joined, string[] L
 internal sealed record MessageRetractedDto(Guid RoomId, ulong Seq);
 
 internal sealed record MessagesErasedDto(Guid RoomId, string Mode, ulong[] Seqs);
+
+internal sealed record ConnectTicketResponseDto(string Ticket);
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(SendMessageResult))]
@@ -318,6 +322,7 @@ internal sealed record MessagesErasedDto(Guid RoomId, string Mode, ulong[] Seqs)
 [JsonSerializable(typeof(PresenceDeltaDto))]
 [JsonSerializable(typeof(MessageRetractedDto))]
 [JsonSerializable(typeof(MessagesErasedDto))]
+[JsonSerializable(typeof(ConnectTicketResponseDto))]
 [JsonSerializable(typeof(ComplianceSettings))]
 [JsonSerializable(typeof(LegalHold))]
 [JsonSerializable(typeof(LegalHold[]))]

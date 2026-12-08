@@ -130,10 +130,10 @@ public class SecurityFixesComposeTests : IClassFixture<WebApplicationFactory<Pro
                 options.WebSocketFactory = async (context, ct) =>
                 {
                     var ws = _factory.Server.CreateWebSocketClient();
-                    ws.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {token}";
+                    ws.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {TestTickets.Exchange(_factory, token)}";
                     return await ws.ConnectAsync(context.Uri, ct);
                 };
-                options.AccessTokenProvider = () => Task.FromResult<string?>(token);
+                options.AccessTokenProvider = async () => await TestTickets.ExchangeAsync(_factory, token);
             })
             .Build();
 
@@ -145,10 +145,10 @@ public class SecurityFixesComposeTests : IClassFixture<WebApplicationFactory<Pro
                 options.WebSocketFactory = async (context, ct) =>
                 {
                     var ws = app.Server.CreateWebSocketClient();
-                    ws.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {token}";
+                    ws.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {TestTickets.Exchange(app, token)}";
                     return await ws.ConnectAsync(context.Uri, ct);
                 };
-                options.AccessTokenProvider = () => Task.FromResult<string?>(token);
+                options.AccessTokenProvider = async () => await TestTickets.ExchangeAsync(app, token);
             })
             .Build();
 

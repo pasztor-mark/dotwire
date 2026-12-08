@@ -74,7 +74,10 @@ the doc section linked.
 - **DSAR export endpoint** (admin role). For a given `sub`, exports that user's messages
   (decrypted), memberships, roles, references to their audit entries, and access-log rows where the user
   is the subject or the actor (empty unless the access log is on). See ARCHITECTURE.md,
-  "Encryption at rest & data lifecycle" ("DSAR export mechanics").
+  "Encryption at rest & data lifecycle" ("DSAR export mechanics"). A message whose key id is no
+  longer configured appears as a placeholder (`content: null`, `undecryptable: true`) in the DSAR
+  export, room history and SSE replay, and is counted in `dotwire.messages.undecryptable`, so no
+  export drops a row silently.
 - **Configurable retention (content and metadata), API and startup config.** Postgres history
   retention (Timescale chunk drops, `O(1)` per chunk) is host-configured and defaults to
   indefinite, settable either at startup (`Dotwire:Retention:MessagesDays`) or live via the
@@ -139,7 +142,7 @@ requirement is our reading; confirm it with counsel.
 | Primitive | Used for | Rests on |
 |---|---|---|
 | SLH-DSA-SHA2-256s (or -128s) | Host token signatures (AUTH.md) | SHA-2 |
-| AES-256-GCM, HKDF-SHA256 | Content at rest, webhook envelopes and presend verdicts | AES and SHA-2 |
+| AES-256-GCM, HKDF-SHA256 | Content at rest, webhook envelopes, presend verdicts and connect tickets | AES and SHA-2 |
 | SHA-256 hash chain | Audit log integrity | SHA-2 |
 | TLS 1.3, `X25519MLKEM768` | Every connection dotwire accepts or makes | X25519 *and* ML-KEM-768 (an attacker must break both) |
 | TLS certificates (ECDSA P-384 recommended) | Server identity on every TLS connection | Elliptic curves: see the first residual risk |
@@ -185,7 +188,8 @@ full control environment, of which dotwire's technical controls are one input.
 | CC6.1 / CC6.6 — logical access controls | JWT signature/claims verification + role cross-check pipeline against `user_roles` and `room_members` (AUTH.md) | Manage who holds `admin`/`auditor` roles; issue and scope host-side JWTs correctly |
 | CC6.7 — transmission and at-rest protection | TLS 1.3 with `X25519MLKEM768` only, terminated by dotwire, with `VerifyFull` Postgres and `tls://` NATS enforced outside Development; sealed webhook bodies; AES-256-GCM at-rest encryption (ARCHITECTURE.md) | Issue, custody and renew dotwire's, Postgres's and NATS's certificates; keep any proxy TCP passthrough; supply and custody the encryption key in production |
 | CC7.2 / CC7.3 — system monitoring and incident detection | Hash-chained audit log, including self-logging of audit access (ARCHITECTURE.md); with `Dotwire:AccessLog:Enabled=true`, the access log of member windows and history reads, with self-logged queries (ARCHITECTURE.md, "Access log"); OpenTelemetry metrics for writer lag against the ROOMS max age, audit backlog against its cap, audit-writer presence, audit `503`s, and access-log `503`s and dropped closes (README, "Metrics") | Monitor the audit and access logs and the OTLP metrics operationally, alert on the README thresholds; define and run an incident response process |
-| CC8.1 — change management | *(no dotwire mechanism — see Host obligation)* | Host owns change management for its deployment: release approval, testing, and rollout process for dotwire and its configuration |
+| CC8.1 — change management | Compatibility rule (from v0.7.0): each release's migrations and NATS messages stay readable by the previous release, and every release's notes say whether rolling back is supported (UPGRADING.md) | Host owns change management for its deployment: release approval, testing, and rollout process for dotwire and its configuration |
+| A1.2 — availability: redundancy and recovery infrastructure (our reading; confirm with counsel) | `GET /readyz` on every node returns `503` when the node cannot reach its Postgres pools or NATS, so a load balancer can route around it (ARCHITECTURE.md, "Realtime and node roles") | Run more than one node behind a balancer that checks `/readyz`; back up Postgres and JetStream; plan capacity |
 
 ### ISO 27001 Annex A (2022)
 
@@ -194,8 +198,10 @@ full control environment, of which dotwire's technical controls are one input.
 | A.5.15 — access control | Role cross-check pipeline (`dw:role` vs. `user_roles`) + room membership check against `room_members` (AUTH.md) | Define the organizational access-control policy; grant/revoke roles and memberships correctly |
 | A.8.10 — information deletion | Redact/delete message API, account erasure (`anonymize` or `delete`), legal holds that block erasure and pause retention, and configurable retention (content and metadata) (ARCHITECTURE.md) | Choose and enforce a retention policy and a hold procedure; record hold placement and release; invoke redaction, erasure and DSAR endpoints as part of an operational process |
 | A.8.12 — data leakage prevention | AES-256-GCM at-rest encryption; audit events never contain message content, only ids | Prevent leakage in host-side systems (logs, backups, exports) outside dotwire's boundary |
+| A.8.14 — redundancy of information processing facilities (our reading; confirm with counsel) | `GET /readyz` lets a load balancer take a node that cannot reach Postgres or NATS out of rotation | Run redundant nodes and redundant Postgres and NATS; check `/readyz` at the balancer |
 | A.8.15 — logging | Hash-chained, append-only audit log of admin, auditor and compliance actions (ARCHITECTURE.md). With `Dotwire:AccessLog:Enabled=true`, an append-only access log of member live windows and history reads, ids only, queried through `GET /audit/access`. With the access log off (the default), member reads and live deliveries are not logged | Ship/retain logs per organizational policy; enable the access log or record in the risk analysis why it is off; review the audit and access logs periodically |
 | A.8.24 — use of cryptography | Both key systems: AES-256-GCM at-rest encryption keys and SLH-DSA JWT signing keys (AUTH.md, "The two key systems"); AES-256-GCM webhook envelopes from a shared secret; TLS key exchange limited to `X25519MLKEM768` (this document, "Post-quantum posture") | Custody and rotate the encryption key, the JWT private key, the webhook secret and the TLS certificates; document key management procedures |
+| A.8.32 — change management | Compatibility rule (from v0.7.0): migrations and NATS messages stay readable by the previous release; rollback support stated per release (UPGRADING.md) | Approve, test and roll out each upgrade; keep the previous version ready for rollback |
 
 **Operator note (CC6.1, CC6.6 and A.5.15):** the mappings above describe the default configuration,
 with the REST auth cache off. Enabling `Dotwire:AuthCacheSeconds` widens the REST revocation window to
@@ -322,6 +328,9 @@ Our reading of Brazil's Lei Geral de Proteção de Dados (Law 13.709/2018). Conf
 - **Audit events are published before the database commit.** A failed commit can leave an
   audit event for a change that did not happen; retrying the (idempotent) admin call then
   produces the change and a second event. The chain never misses a change that did happen.
+- **Messages are readable only while their key is configured.** Removing a key id that still
+  protects stored messages leaves those messages as placeholders in every export. The export lists
+  them, but their content is gone for as long as the key is.
 - **DSAR export bypasses room membership by design** (see AUTH.md) and is audited as
   `dsar.exported`. Admin reads of role and membership metadata are not individually audited.
 - **Revocation of live sockets is eventually consistent.** A lost NATS broadcast is caught by
