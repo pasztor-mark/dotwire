@@ -6,7 +6,6 @@ using Dotwire.Crypto;
 using Dotwire.Nats;
 using Microsoft.Extensions.Options;
 using NATS.Client.Core;
-using NATS.Client.JetStream;
 
 namespace Dotwire.Api;
 
@@ -14,7 +13,7 @@ public sealed record SendRejection(string Code, string? Reason = null);
 
 public sealed class MessageSend(
     MessageCipher cipher,
-    INatsJSContext js,
+    [FromKeyedServices(JetStreamGroupCommitter.Rooms)] JetStreamGroupCommitter committer,
     INatsConnection nats,
     IOptions<DotwireOptions> dotwireOptions,
     IOptions<NatsOptions> natsOptions,
@@ -63,7 +62,7 @@ public sealed class MessageSend(
         try
         {
             result = await MessagePublisher.PublishAsync(
-                roomId, senderId, plaintext, cipher, js, nats, natsOptions.Value, _logger, metrics, ct,
+                roomId, senderId, plaintext, cipher, committer, nats, natsOptions.Value, _logger, metrics, ct,
                 hasKey ? $"{roomId:N}:{senderId}:{idempotencyKey}" : null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

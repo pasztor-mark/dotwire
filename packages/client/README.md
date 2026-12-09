@@ -4,13 +4,17 @@ For coding agents adding dotwire to an application, see the [SDK integration gui
 
 Full documentation: [https://dotwire.dev/docs](https://dotwire.dev/docs)
 
-Official TypeScript/JavaScript client SDK for **dotwire**, the high-throughput, self-hosted real-time messaging infrastructure.
+Official TypeScript/JavaScript client SDK for **dotwire**, the compliance-first, self-hosted chat backend.
+Every admin and compliance action on the server lands in a hash-chained, tamper-evident audit log, and
+dotwire is post-quantum ready: your backend signs access tokens with SLH-DSA (FIPS 205), and the server
+accepts only TLS 1.3 with the hybrid `X25519MLKEM768` key exchange. dotwire is compliance-ready, not certified: it gives you the technical controls, and certification attaches to your deployment ([COMPLIANCE.md](https://github.com/pasztor-mark/dotwire/blob/main/COMPLIANCE.md)).
 
 [![npm version](https://img.shields.io/npm/v/@dotwire/client.svg)](https://www.npmjs.com/package/@dotwire/client)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](https://github.com/pasztor-mark/dotwire)
 
 ## Features
 
+- **Connect Tickets:** Each connection exchanges the access token for a single-use, 30-second ticket, so the long-lived token never travels in a URL or stays attached to a socket.
 - **Scoped Room Handles:** Fluid, object-oriented API via `client.room(roomId)`.
 - **Real-Time SignalR & NATS Fanout:** Sub-millisecond latency for message delivery, ephemeral typing, and presence.
 - **Intelligent Typing Controller:** Built-in keystroke throttling (`1000ms`), natural auto-stop timeouts (`3000ms`), and auto-expiring typing listeners (`3500ms`).
@@ -330,10 +334,11 @@ const client = new DotwireClient({
 });
 ```
 
-Tokens signed with 256s keys are about 40 KB and travel in the WebSocket URL
-(`?access_token=`). Current desktop browsers have no practical limit there, but browsers (desktop
-and mobile) have not been tested with 256s tokens yet; if a browser or proxy in your path rejects
-the URL, have the host switch to 128s keys (about 11 KB).
+Before each connect and reconnect, the client exchanges its access token for a short-lived,
+single-use connect ticket (`POST {realtimeUrl}/realtime/ticket`), so only the short ticket reaches
+the WebSocket URL (`?access_token=`), never the token itself. Against a server older than 0.7.2,
+which has no ticket endpoint, the client falls back to sending the token with the connection
+request and logs a one-time `console.warn` asking you to upgrade the server.
 
 ### Errors
 

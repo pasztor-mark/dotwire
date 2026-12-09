@@ -470,9 +470,12 @@ public sealed class RoomInterestManager : IAsyncDisposable
 
                     PublishToHub(connections, "ReceiveMessage", delivery);
 
-                    var ssePayload = new SseMessagePayload(roomMessage.RoomId, roomMessage.Seq, roomMessage.SenderId, roomMessage.Time, plaintext, Replayed: false);
-                    var sseData = JsonSerializer.SerializeToUtf8Bytes(ssePayload, DotwireJsonContext.Default.SseMessagePayload);
-                    PublishToSse(roomId, new SseOutboundEvent("message", sseData, roomMessage.Seq));
+                    if (_sseChannels.ContainsKey(roomId))
+                    {
+                        var ssePayload = new SseMessagePayload(roomMessage.RoomId, roomMessage.Seq, roomMessage.SenderId, roomMessage.Time, plaintext, Replayed: false);
+                        var sseData = JsonSerializer.SerializeToUtf8Bytes(ssePayload, DotwireJsonContext.Default.SseMessagePayload);
+                        PublishToSse(roomId, new SseOutboundEvent("message", sseData, roomMessage.Seq));
+                    }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {

@@ -4,9 +4,14 @@ For coding agents adding dotwire to an application, see the [SDK integration gui
 
 Full documentation: [https://dotwire.dev/docs](https://dotwire.dev/docs)
 
-Host-side SDK: mints SLH-DSA (FIPS 205) tokens with the host's private key and talks to dotwire
-over HTTP. Every message reaches dotwire *through the host backend*, which is what makes the
-moderation hooks below both cheap and complete.
+Host-side SDK for **dotwire**, the compliance-first, self-hosted chat backend. It mints
+post-quantum SLH-DSA (FIPS 205) tokens with the host's private key and talks to dotwire over HTTP,
+including the compliance surface: audit trail and chain verification, legal holds, retention,
+redaction, account erasure, DSAR export and the access log. Every admin and compliance action lands
+in a hash-chained, tamper-evident audit log. dotwire is compliance-ready, not certified: it gives you the technical controls, and certification attaches to your deployment ([COMPLIANCE.md](https://github.com/pasztor-mark/dotwire/blob/main/COMPLIANCE.md)).
+
+Every message reaches dotwire *through the host backend*, which is what makes the moderation hooks
+below both cheap and complete.
 
 **Requirements:** targets `net10.0` only (`SlhDsa` exists only there; .NET 8 and 9 reached end of
 life on 2026-11-10) and needs **Linux with OpenSSL 3.5 or later**, for example the
@@ -62,7 +67,7 @@ each until about a minute before it expires.
 
 **Multinode:** set `RealtimeUrl` to the gateway hostname (for example
 `https://rt.chat.example.com`) when gateways and API nodes have separate hostnames. Only the SSE
-stream (`StreamEventsAsync`) uses it; every REST call stays on `BaseUrl`. Unset, it falls back to
+stream (`StreamEventsAsync`) and `CreateConnectTicketAsync` use it; every other REST call stays on `BaseUrl`. Unset, it falls back to
 `BaseUrl`.
 
 ## Dependency injection (`AddDotwireHost`) - requires two extra packages
@@ -399,7 +404,7 @@ var count = await client.ExportRoomHistoryAsync(roomId, "host-export", export);
 `ExportRoomHistoryAsync` reads history as the named user, so that user must be a room member. Add a
 dedicated export member through `AddRoomMembersAsync` (audited as `member.added` and visible to
 participants), and remove it afterwards. The export pages from the oldest message and writes one
-`HistoryMessage` per line.
+`HistoryMessage` per line. A message whose encryption key id is no longer configured on the server is written as a placeholder with `content: null` and `undecryptable: true`, so the export never skips a row silently.
 
 ## SSE event streaming
 
@@ -423,6 +428,26 @@ By default (`StreamOptions.AutoResume = true`) a dropped connection reconnects w
 30s) and the cached per-user token (re-minted near expiry) on each attempt - until cancelled or a
 `RevokedEvent` is yielded, which never triggers a reconnect. The stream connects to `RealtimeUrl`
 when set, otherwise to `BaseUrl`.
+
+`StreamEventsAsync` authenticates with a connect ticket automatically: before every connect
+attempt it posts the user's token to `POST /realtime/ticket` and opens the stream with the
+returned single-use ticket (valid 30 s), so the long-lived stream never carries the token. A
+server older than 0.7.2 answers `404`, and only then does the stream fall back to sending the
+token. Any other ticket failure (`401`, `429`, `5xx`) fails the attempt without sending the token:
+with `AutoResume`, a `429` or `5xx` is retried with backoff and a `401` ends the stream. A `401` on
+the stream itself, after a ticket was sent (for example during an `Auth__TicketSecret` rotation), is
+retried once with a fresh ticket; a second `401` ends the stream.
+
+To hand a ticket to a client yourself (for example a browser opening the hub or an
+`EventSource`), call `CreateConnectTicketAsync`:
+
+```csharp
+var ticket = await client.CreateConnectTicketAsync("user-42");
+```
+
+`role` defaults to the cached role for that user, else `member`. The request goes to
+`RealtimeUrl` when set, otherwise to `BaseUrl`. Any non-success status, `404` included, throws
+`DotwireApiException`. Request a fresh ticket for every connect: each one opens one connection.
 
 ## Errors
 

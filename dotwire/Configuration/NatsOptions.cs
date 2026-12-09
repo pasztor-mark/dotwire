@@ -65,6 +65,8 @@ public sealed class NatsOptions
 
     public AuditWriterSection AuditWriter { get; set; } = new();
 
+    public GroupCommitSection GroupCommit { get; set; } = new();
+
     public string AccessLogStream { get; set; } = "ACCESS";
 
     public string AccessLogSubject { get; set; } = "dotwire.access";
@@ -87,8 +89,11 @@ public sealed class AuditWriterSection
 
     /// <summary>Delay before retrying the advisory lock when another node holds it.</summary>
     public int StandbyRetrySeconds { get; set; } = 5;
-    
-    
+}
+
+public sealed class GroupCommitSection
+{
+    public bool Enabled { get; set; }
 }
 
 public sealed class AccessLogWriterSection

@@ -18,7 +18,7 @@ services:
 
   # WS holders
   dotwire-gateway-1:
-    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.7.1}
+    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.7.2}
     build:
       context: .
       dockerfile: dotwire/Dockerfile
@@ -49,12 +49,16 @@ services:
       Dotwire__DisableAllLogging: "${Dotwire__DisableAllLogging:-false}"
       Dotwire__DisableMetrics: "${Dotwire__DisableMetrics:-false}"
       Dotwire__EnableTracing: "${Dotwire__EnableTracing:-false}"
+      Dotwire__Kestrel__PreferInlineScheduling: "${Dotwire__Kestrel__PreferInlineScheduling:-false}"
+      Nats__GroupCommit__Enabled: "${Nats__GroupCommit__Enabled:-false}"
       OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}"
       Dotwire__Encryption__Keys__k1: "${Dotwire__Encryption__Keys__k1:?set Dotwire__Encryption__Keys__k1 in .env}"
       Nats__Url: "nats://${NATS_USER:?set NATS_USER in .env}:${NATS_PASSWORD:?set NATS_PASSWORD in .env}@nats-1:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-2:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-3:4222"
       Auth__Issuer: "${Auth__Issuer:?set Auth__Issuer in .env}"
       Auth__Audience: "${Auth__Audience:?set Auth__Audience in .env}"
       Auth__Keys__dev: "${Auth__Keys__dev:?set Auth__Keys__dev in .env}"
+      Auth__TicketSecret: "${Auth__TicketSecret:?set Auth__TicketSecret in .env (openssl rand -base64 32)}"
+      Auth__AllowTokenConnects: "${Auth__AllowTokenConnects:-false}"
       # Optional — webhooks, SSE, rate limits, retention. Defaults need nothing set; these are
       # illustrative only. See .env.example for the full list.
       # Dotwire__Webhooks__Presend__Url: "https://my-host.example.com/webhooks/dotwire/presend"
@@ -80,7 +84,7 @@ services:
         condition: service_healthy
 
   dotwire-gateway-2:
-    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.7.1}
+    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.7.2}
     build:
       context: .
       dockerfile: dotwire/Dockerfile
@@ -111,12 +115,16 @@ services:
       Dotwire__DisableAllLogging: "${Dotwire__DisableAllLogging:-false}"
       Dotwire__DisableMetrics: "${Dotwire__DisableMetrics:-false}"
       Dotwire__EnableTracing: "${Dotwire__EnableTracing:-false}"
+      Dotwire__Kestrel__PreferInlineScheduling: "${Dotwire__Kestrel__PreferInlineScheduling:-false}"
+      Nats__GroupCommit__Enabled: "${Nats__GroupCommit__Enabled:-false}"
       OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}"
       Dotwire__Encryption__Keys__k1: "${Dotwire__Encryption__Keys__k1:?set Dotwire__Encryption__Keys__k1 in .env}"
       Nats__Url: "nats://${NATS_USER:?set NATS_USER in .env}:${NATS_PASSWORD:?set NATS_PASSWORD in .env}@nats-1:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-2:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-3:4222"
       Auth__Issuer: "${Auth__Issuer:?set Auth__Issuer in .env}"
       Auth__Audience: "${Auth__Audience:?set Auth__Audience in .env}"
       Auth__Keys__dev: "${Auth__Keys__dev:?set Auth__Keys__dev in .env}"
+      Auth__TicketSecret: "${Auth__TicketSecret:?set Auth__TicketSecret in .env (openssl rand -base64 32)}"
+      Auth__AllowTokenConnects: "${Auth__AllowTokenConnects:-false}"
       # Optional — webhooks, SSE, rate limits, retention. Defaults need nothing set; these are
       # illustrative only. See .env.example for the full list.
       # Dotwire__Webhooks__Presend__Url: "https://my-host.example.com/webhooks/dotwire/presend"
@@ -143,7 +151,7 @@ services:
 
   # Rest and postgres
   dotwire-api-1:
-    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.7.1}
+    image: ghcr.io/pasztor-mark/dotwire:${DOTWIRE_VERSION:-0.7.2}
     build:
       context: .
       dockerfile: dotwire/Dockerfile
@@ -176,6 +184,8 @@ services:
       Dotwire__DisableAllLogging: "${Dotwire__DisableAllLogging:-false}"
       Dotwire__DisableMetrics: "${Dotwire__DisableMetrics:-false}"
       Dotwire__EnableTracing: "${Dotwire__EnableTracing:-false}"
+      Dotwire__Kestrel__PreferInlineScheduling: "${Dotwire__Kestrel__PreferInlineScheduling:-false}"
+      Nats__GroupCommit__Enabled: "${Nats__GroupCommit__Enabled:-false}"
       OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}"
       Dotwire__Encryption__Keys__k1: "${Dotwire__Encryption__Keys__k1:?set Dotwire__Encryption__Keys__k1 in .env}"
       Nats__Url: "nats://${NATS_USER:?set NATS_USER in .env}:${NATS_PASSWORD:?set NATS_PASSWORD in .env}@nats-1:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-2:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-3:4222"

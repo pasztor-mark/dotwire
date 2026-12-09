@@ -31,4 +31,14 @@ public sealed class RoomAccessCheck(
 
         return role is not null && isMember && role == claimedRole;
     }
+
+    public Task<(string? Role, bool IsMember)> LookupAsync(Guid roomId, string sub, CancellationToken ct) =>
+        batcher is not null
+            ? batcher.LookupAsync(roomId, sub, ct)
+            : store.GetRoleAndMembershipAsync(roomId, sub, ct);
+
+    public async Task<bool> IsMemberAsync(Guid roomId, string sub, CancellationToken ct) =>
+        batcher is not null
+            ? (await batcher.LookupAsync(roomId, sub, ct)).IsMember
+            : await store.IsMemberAsync(roomId, sub, ct);
 }

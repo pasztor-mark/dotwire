@@ -79,6 +79,7 @@ public sealed class AccessLogWriterComposeTests : IAsyncDisposable
             if (maxBytes is not null)
                 b.UseSetting("Nats:AccessLogMaxBytes", maxBytes.Value.ToString());
             b.UseSetting("Dotwire:Role", role);
+            b.UseSetting("Auth:TicketSecret", TestTickets.Secret);
             b.UseSetting("Dotwire:AccessLog:Enabled", enabled ? "true" : "false");
             b.UseSetting("Auth:Issuer", TestTokens.Issuer);
             b.UseSetting("Auth:Audience", TestTokens.Audience);

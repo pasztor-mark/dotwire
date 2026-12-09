@@ -10,10 +10,10 @@ namespace Dotwire.Auth;
 
 public sealed class SlhDsaSecurityKey : AsymmetricSecurityKey
 {
-    internal const int MaxVerifiedSignatures = 100_000;
+    internal const int MaxVerifiedSignatures = 200_000;
     private static readonly long VerifiedTtl = 10 * 60 * Stopwatch.Frequency;
 
-    private readonly ConcurrentDictionary<string, long> _verified = new(StringComparer.Ordinal);
+    private readonly VerifiedSignatureCache _verified = new(MaxVerifiedSignatures);
 
     internal SlhDsaSecurityKey(SlhDsa key, string algorithm)
     {
@@ -47,15 +47,56 @@ public sealed class SlhDsaSecurityKey : AsymmetricSecurityKey
         var id = Convert.ToBase64String(hash.GetHashAndReset());
 
         var now = Stopwatch.GetTimestamp();
-        if (_verified.TryGetValue(id, out var expiresAt) && now < expiresAt)
+        if (_verified.Contains(id, now))
             return true;
 
         if (!Key.VerifyData(input, signature))
             return false;
 
-        if (_verified.Count >= MaxVerifiedSignatures)
-            _verified.Clear();
-        _verified[id] = now + VerifiedTtl;
+        _verified.Add(id, now, VerifiedTtl);
         return true;
+    }
+}
+
+internal sealed class VerifiedSignatureCache(int capacity)
+{
+    private readonly ConcurrentDictionary<string, long> _entries = new(StringComparer.Ordinal);
+    private int _pruning;
+
+    public int Count => _entries.Count;
+
+    public bool Contains(string id, long now) => _entries.TryGetValue(id, out var expiresAt) && now < expiresAt;
+
+    public void Add(string id, long now, long ttl)
+    {
+        if (_entries.Count >= capacity)
+        {
+            if (Interlocked.Exchange(ref _pruning, 1) != 0)
+                return;
+            try
+            {
+                Prune(now);
+            }
+            finally
+            {
+                Volatile.Write(ref _pruning, 0);
+            }
+        }
+        _entries[id] = now + ttl;
+    }
+
+    private void Prune(long now)
+    {
+        foreach (var entry in _entries)
+            if (now >= entry.Value)
+                _entries.TryRemove(entry);
+
+        var target = capacity - Math.Max(1, capacity / 10);
+        foreach (var entry in _entries)
+        {
+            if (_entries.Count <= target)
+                break;
+            _entries.TryRemove(entry.Key, out _);
+        }
     }
 }

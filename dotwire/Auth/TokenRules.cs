@@ -28,8 +28,18 @@ public static partial class TokenRules
     }
 
     public static bool AcceptsQueryToken(string method, PathString path) =>
-        HttpMethods.IsGet(method) &&
-        (path.StartsWithSegments("/hub/rooms") || SseRoute().IsMatch(path.Value ?? string.Empty));
+        path.StartsWithSegments("/hub/rooms")
+            ? HttpMethods.IsGet(method) || HttpMethods.IsConnect(method)
+            : HttpMethods.IsGet(method) && SseRoute().IsMatch(path.Value ?? string.Empty);
+
+    public static bool IsConnectRoute(string method, PathString path) =>
+        path.StartsWithSegments("/hub/rooms") ||
+        (HttpMethods.IsGet(method) &&
+         SseRouteAnyId().Match(path.Value ?? string.Empty) is { Success: true } match &&
+         Guid.TryParse(match.Groups[1].ValueSpan, out _));
+
+    [GeneratedRegex("^/rooms/([^/]+)/events/?$", RegexOptions.IgnoreCase)]
+    private static partial Regex SseRouteAnyId();
 
     [GeneratedRegex("^/rooms/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/events/?$")]
     private static partial Regex SseRoute();

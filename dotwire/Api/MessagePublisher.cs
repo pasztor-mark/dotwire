@@ -2,8 +2,8 @@ using System.Diagnostics;
 using System.Text.Json;
 using Dotwire.Configuration;
 using Dotwire.Crypto;
+using Dotwire.Nats;
 using NATS.Client.Core;
-using NATS.Client.JetStream;
 using NATS.Client.JetStream.Models;
 
 namespace Dotwire.Api;
@@ -22,7 +22,7 @@ public static class MessagePublisher
         string senderId,
         byte[] plaintext,
         MessageCipher cipher,
-        INatsJSContext js,
+        JetStreamGroupCommitter committer,
         INatsConnection nats,
         NatsOptions natsOptions,
         ILogger logger,
@@ -30,7 +30,7 @@ public static class MessagePublisher
         CancellationToken ct,
         string? msgId = null)
     {
-        var (live, duplicate) = await PublishDurableCoreAsync(roomId, senderId, plaintext, cipher, js, natsOptions, metrics, msgId, ct);
+        var (live, duplicate) = await PublishDurableCoreAsync(roomId, senderId, plaintext, cipher, committer, natsOptions, metrics, msgId, ct);
         if (!duplicate)
             await PublishLiveAsync(live, nats, natsOptions, logger, ct);
         return new PublishResult(live.Seq, live.Time, duplicate);
@@ -41,18 +41,18 @@ public static class MessagePublisher
         string senderId,
         byte[] plaintext,
         MessageCipher cipher,
-        INatsJSContext js,
+        JetStreamGroupCommitter committer,
         NatsOptions natsOptions,
         DotwireMetrics metrics,
         CancellationToken ct) =>
-        (await PublishDurableCoreAsync(roomId, senderId, plaintext, cipher, js, natsOptions, metrics, null, ct)).Live;
+        (await PublishDurableCoreAsync(roomId, senderId, plaintext, cipher, committer, natsOptions, metrics, null, ct)).Live;
 
     private static async Task<(RoomLiveMessage Live, bool Duplicate)> PublishDurableCoreAsync(
         Guid roomId,
         string senderId,
         byte[] plaintext,
         MessageCipher cipher,
-        INatsJSContext js,
+        JetStreamGroupCommitter committer,
         NatsOptions natsOptions,
         DotwireMetrics metrics,
         string? msgId,
@@ -68,11 +68,7 @@ public static class MessagePublisher
         PubAckResponse ack;
         try
         {
-            ack = await js.PublishAsync<byte[]>(
-                $"{natsOptions.RoomSubjectPrefix}{roomId}",
-                payload,
-                opts: msgId is null ? null : new NatsJSPubOpts { MsgId = msgId },
-                cancellationToken: ct);
+            ack = await committer.PublishAsync($"{natsOptions.RoomSubjectPrefix}{roomId}", payload, msgId, ct);
         }
         catch
         {

@@ -65,6 +65,9 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
     
     private static HubConnection Connect(WebApplicationFactory<Program> app, string token) =>
+        ConnectWith(app, () => TestTickets.Exchange(app, token));
+
+    private static HubConnection ConnectWith(WebApplicationFactory<Program> app, Func<string> ticket) =>
         new HubConnectionBuilder()
             .WithUrl(new Uri(app.Server.BaseAddress, "/hub/rooms"), options =>
             {
@@ -73,7 +76,7 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
                 options.WebSocketFactory = async (context, ct) =>
                 {
                     var ws = app.Server.CreateWebSocketClient();
-                    ws.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {token}";
+                    ws.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {ticket()}";
                     return await ws.ConnectAsync(context.Uri, ct);
                 };
             })
@@ -131,6 +134,39 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
     }
 
     [Fact]
+    public async Task Subscribe_WithBatching_RunsBothChecksThroughTheBatcher()
+    {
+        var room = Guid.NewGuid();
+        var store = MemberStore(room);
+        var app = OfflineApp.Create(factory, store, b => b.UseSetting("Dotwire:AuthBatching:Enabled", "true"));
+
+        await using var connection = Connect(app, TestTokens.Mint("u1"));
+        await connection.StartAsync(Ct);
+        await connection.InvokeAsync("Subscribe", room, Ct);
+
+        Assert.Equal(2, store.CombinedChecks);
+        Assert.Single(app.Services.GetRequiredService<RoomInterestManager>().LiveSubscriptions());
+    }
+
+    [Fact]
+    public async Task Subscribe_WithBatching_RevokedWhileRegistering_IsForbiddenAndUnsubscribed()
+    {
+        var store = new FakeAccessStore();
+        store.Roles["u1"] = "member";
+        var room = Guid.NewGuid();
+        store.MembershipOverride = (_, _, call) => call == 1;
+        var app = OfflineApp.Create(factory, store, b => b.UseSetting("Dotwire:AuthBatching:Enabled", "true"));
+
+        await using var connection = Connect(app, TestTokens.Mint("u1"));
+        await connection.StartAsync(Ct);
+        var ex = await Assert.ThrowsAsync<HubException>(() => connection.InvokeAsync("Subscribe", room, Ct));
+
+        Assert.Contains("Forbidden", ex.Message);
+        Assert.Equal(2, store.CombinedChecks);
+        Assert.Empty(app.Services.GetRequiredService<RoomInterestManager>().LiveSubscriptions());
+    }
+
+    [Fact]
     public async Task Hub_ConnectionsPerUserAreCapped()
     {
         var store = new FakeAccessStore();
@@ -164,16 +200,19 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
         store.Roles["u1"] = "member";
         var app = OfflineApp.Create(factory, store, b =>
         {
-            b.UseSetting("Dotwire:RateLimits:Read:PermitLimit", "1");
+            b.UseSetting("Dotwire:RateLimits:Read:PermitLimit", "3");
             b.UseSetting("Dotwire:RateLimits:Read:TokensPerPeriod", "1");
             b.UseSetting("Dotwire:RateLimits:Read:PeriodSeconds", "3600");
         });
+        var firstTicket = await TestTickets.ExchangeAsync(app, TestTokens.Mint("u1"), Ct);
+        var secondTicket = await TestTickets.ExchangeAsync(app, TestTokens.Mint("u1"), Ct);
 
-        await using var first = Connect(app, TestTokens.Mint("u1"));
+        await using var first = ConnectWith(app, () => firstTicket);
         await first.StartAsync(Ct);
-        await using var second = Connect(app, TestTokens.Mint("u1"));
+        await using var second = ConnectWith(app, () => secondTicket);
 
-        await Assert.ThrowsAnyAsync<Exception>(() => second.StartAsync(Ct));
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => second.StartAsync(Ct));
+        Assert.Contains("429", ex.ToString());
     }
 
     private WebApplicationFactory<Program> HubSendApp(
@@ -355,11 +394,30 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
         store.MembershipOverride = (_, _, call) => call == 1;
         var app = OfflineApp.Create(factory, store);
         var client = app.CreateClient();
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", TestTokens.Mint("u1"));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await TestTickets.ExchangeAsync(app, TestTokens.Mint("u1"), Ct));
 
         var response = await client.GetAsync($"/rooms/{room}/events", HttpCompletionOption.ResponseHeadersRead, Ct);
 
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Empty(app.Services.GetRequiredService<RoomInterestManager>().LiveSubscriptions());
+        Assert.Equal(0, app.Services.GetRequiredService<UserConnectionLimiter>().CountFor("u1"));
+    }
+
+    [Fact]
+    public async Task Sse_WithBatching_RevokedWhileRegistering_Is403()
+    {
+        var store = new FakeAccessStore();
+        store.Roles["u1"] = "member";
+        var room = Guid.NewGuid();
+        store.MembershipOverride = (_, _, call) => call == 1;
+        var app = OfflineApp.Create(factory, store, b => b.UseSetting("Dotwire:AuthBatching:Enabled", "true"));
+        var client = app.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await TestTickets.ExchangeAsync(app, TestTokens.Mint("u1"), Ct));
+
+        var response = await client.GetAsync($"/rooms/{room}/events", HttpCompletionOption.ResponseHeadersRead, Ct);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Equal(2, store.CombinedChecks);
         Assert.Empty(app.Services.GetRequiredService<RoomInterestManager>().LiveSubscriptions());
         Assert.Equal(0, app.Services.GetRequiredService<UserConnectionLimiter>().CountFor("u1"));
     }
@@ -377,7 +435,7 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
         using var capture = new MetricCapture(app.Services.GetRequiredService<IMeterFactory>());
 
         var client = app.CreateClient();
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", TestTokens.Mint("u1"));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await TestTickets.ExchangeAsync(app, TestTokens.Mint("u1"), Ct));
         var response = await client.GetAsync($"/rooms/{room}/events", HttpCompletionOption.ResponseHeadersRead, Ct);
 
         Assert.Equal(HttpStatusCode.TooManyRequests, response.StatusCode);

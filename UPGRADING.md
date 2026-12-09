@@ -1,3 +1,32 @@
+# v0.7.2
+
+An upgraded server refuses 0.7.1 and older clients on hub and SSE connects until they are upgraded or `Auth__AllowTokenConnects=true` is set.
+
+| Area | Behavior | What to do |
+|---|---|---|
+| Connect tickets | The hub and the SSE endpoint take a short-lived connect ticket instead of the access token. Clients get one from `POST /realtime/ticket`; `@dotwire/client`, `Dotwire.Host` and `@dotwire/host` 0.7.2 do it automatically. **An access token sent on a hub or SSE connect is refused by default**, in the URL or in a header: every connection opened that way keeps the whole token in server memory for its lifetime (about 319 KB with 256s keys, against 50–54 KB with a ticket, measured at 5,000 connections on a 2-CPU Docker VM) and puts a long-lived credential in a URL. | Upgrade the SDKs together with the server. Hand-written clients: request a ticket and connect with it. Multinode: set `Auth__TicketSecret` (`openssl rand -base64 32`) to the same value on every gateway. If some clients cannot be upgraded yet, set `Auth__AllowTokenConnects=true`, watch `dotwire.auth.connects` until `credential="token"` reaches zero, then turn it off. The switch is removed in v0.8.0. |
+
+Within that upgrade, upgrade the SDKs first, then the server: the 0.7.2 SDKs fall back to the access token when `POST /realtime/ticket` answers `404`, so they work against older servers. Browser tabs that are already open keep the old bundle until they reload.
+
+During a rolling gateway upgrade, a connect whose ticket request and connect land on gateways running different versions can fail.
+
+A connect now spends two `read` rate-limit permits, one for the ticket request and one for the connect.
+
+| Area | Behavior | What to do |
+|---|---|---|
+| Readiness | New `GET /readyz` on every node: `200` when the node's Postgres pools and NATS answer, `503` otherwise, with an empty body. `/healthz` is unchanged. Each node opens one extra Postgres connection for the check (two on `All`/`Api`). The bundled HAProxy still checks `/healthz`. | Nothing required. Point your load balancer's health check at `/readyz` if you want nodes that lose Postgres or NATS taken out of rotation, and allow for the extra connections in `max_connections`. |
+| Group commit (opt-in) | `Nats__GroupCommit__Enabled` (default `false`) sends concurrent message-send and access-log publishes to JetStream as one atomic batch. It needs NATS 2.15.3 or later (dotwire refuses to start on an older server), `jetstream { sync_interval: always }` to be useful, and NATS batch limits at their defaults. While it is on, a send fails with `stream_unavailable` within about two NATS request timeouts (5 s each) instead of waiting while NATS is unreachable. See README, "Performance notes." | Nothing, unless you opt in. Set the same value on every node; a mismatch falls back to single publishes and logs a warning. |
+| Messages that cannot be decrypted | A stored message whose encryption key id is no longer configured used to be left out of `GET /rooms/{id}/messages` and the SSE replay without an error, so `exportRoomHistory` / `ExportRoomHistoryAsync` could return a short export and still succeed. Both now return it as a placeholder with `content: null` and `undecryptable: true`, the way the DSAR export already did, and count it in `dotwire.messages.undecryptable` (`surface` = `history`, `sse_replay`, `dsar_export`). `@dotwire/client` keeps `content` a string (`''`) and sets `undecryptable: true`. | Keep every key id that still has stored messages in `Dotwire:Encryption:Keys`. Alert on `dotwire.messages.undecryptable` above zero. Host code that reads history or SSE content in .NET or `@dotwire/host` should handle `null` content. |
+
+**Compatibility rule (from v0.7.0 on).** Each release's database migrations and NATS messages (room
+traffic, audit events, revocation and access-cache broadcasts, erasure notices) stay readable by the
+previous release. New fields are optional, and nothing is removed or renamed within one release. The
+audit canonical form stays frozen. Each release's notes say whether rolling back is supported.
+
+**Rolling back to v0.7.1 is supported.** v0.7.2 adds no migration (`dotwire/Migrations` is unchanged)
+and no NATS message changes. The 0.7.2 SDKs fall back to the access token when the server answers
+`POST /realtime/ticket` with `404`, so they keep working against a 0.7.1 server.
+
 # v0.7.0
 
 A breaking security release. Every security-relevant public-key dependency moves to primitives

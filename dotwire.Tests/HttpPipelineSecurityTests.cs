@@ -99,6 +99,9 @@ public class HttpPipelineSecurityTests(WebApplicationFactory<Program> factory) :
             var request = new HttpRequestMessage(new HttpMethod(method), string.Format(route, room));
             if (method == "POST")
                 request.Content = JsonContent.Create(new { content = "hi" });
+            if (route.EndsWith("/events") && Guid.TryParse(room, out _))
+                request.Headers.Authorization = new AuthenticationHeaderValue(
+                    "Bearer", TestTickets.Exchange(app, c.DefaultRequestHeaders.Authorization!.Parameter!));
             return c.SendAsync(request, Ct);
         }
 
@@ -258,7 +261,7 @@ public class HttpPipelineSecurityTests(WebApplicationFactory<Program> factory) :
         store.Members[(Room, "u1")] = true;
 
         var response = await app.CreateClient()
-            .GetAsync($"/rooms/{Room}/events?access_token={TestTokens.Mint("u1")}", Ct);
+            .GetAsync($"/rooms/{Room}/events?access_token={await TestTickets.ExchangeAsync(app, TestTokens.Mint("u1"), Ct)}", Ct);
 
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }

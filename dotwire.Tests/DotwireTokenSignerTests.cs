@@ -45,7 +45,7 @@ public class DotwireTokenSignerTests(WebApplicationFactory<Program> factory) : I
                 o.WebSocketFactory = async (context, ct) =>
                 {
                     var ws = app.Server.CreateWebSocketClient();
-                    ws.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {token}";
+                    ws.ConfigureRequest = request => request.Headers.Authorization = $"Bearer {TestTickets.Exchange(app, token)}";
                     return await ws.ConnectAsync(context.Uri, ct);
                 };
             })

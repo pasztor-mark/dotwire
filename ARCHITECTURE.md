@@ -31,6 +31,8 @@ reconnect/replay story has to be built on sequence numbers rather than on Postgr
 current. (The history endpoint hides most of that lag by topping its page up from the
 JetStream tail — see "Read path.")
 
+**Group commit (opt-in).** With `Nats__GroupCommit__Enabled=true` (default `false`), concurrent publishes for message sends and access-log events are sent as one atomic JetStream batch, which NATS flushes once; a lone message is published as before, and audit events and erasure notices are never batched. The option is useful only when NATS runs with `jetstream { sync_interval: always }`, which makes NATS flush every write to disk before it acknowledges. Without group commit that caps a stream at the disk's fsync rate. It needs NATS 2.15.3 or later and the same value on every node; a mismatch falls back to single publishes and logs a warning. NATS batch limits must stay at their defaults, which allow at least 256 messages per batch.
+
 **Ordering token:** the JetStream stream sequence, monotonic within a room (each room has its
 own subject on the stream, so ordering is per-room, not global). **Gap-fill contract:** a
 reconnecting or lagging client is served "room X, seq > N" — give me everything after the
@@ -146,8 +148,9 @@ harnesses that rides the same NATS fanout. Sending does not require holding a so
 endpoint exists regardless of SignalR**, specifically so host backends can inject system
 messages (bot replies, notifications, moderation actions) without maintaining a live
 connection just to publish. **Members send over the hub by default** (`Dotwire:HubSend:Enabled`
-and `@dotwire/client`'s `hubSend` both default to `true`), so the ~40 KB token crosses the wire
-once per connection rather than once per message. Each hub send needs a live subscription to the
+and `@dotwire/client`'s `hubSend` both default to `true`), so a connection carries only a connect
+ticket, and the ~40 KB token crosses the wire once per ticket request rather than once per message.
+Each hub send needs a live subscription to the
 room and then runs the same role and membership check as a REST send (`RoomAccessCheck`, shared
 with `RoomAccessFilter`), so a demoted or removed user's next send is refused with `Forbidden`
 without waiting for the membership sweep. That costs a gateway one read-pool query per hub send;
@@ -155,6 +158,33 @@ subscribe, typing and fanout stay free of per-message queries. Gateway nodes the
 JetStream, and they run presend for hub sends, so they need outbound access to the webhook URLs.
 REST stays for hosts and as the client's fallback (not connected, not subscribed, or `sendUrl`
 set).
+
+**Readiness.** Every role maps `GET /readyz` beside `/healthz`. A hosted service runs this role's
+checks every 2 s with a 1 s timeout each: `SELECT 1` on a dedicated one-connection read pool
+(`readiness-read`) on every role, the same on a write pool (`readiness-write`) on `All`/`Api`, and
+`INatsConnection.ConnectionState == Open` when NATS is enabled. The probe pools are separate from
+the request pools, so read-pool exhaustion does not flip readiness, and the read check never
+touches the write source. The endpoint reads the stored result: `200` when every check passed
+in a round at most 6 s old and the node is not draining, otherwise `503`, with an empty body.
+Transitions are logged once, with check names and exception types only. Background lag does
+not count, because it would take every node out together and no reroute fixes it.
+
+**Connect tickets.** A hub or SSE connect presents a ticket from `POST /realtime/ticket`, never the
+access token (AUTH.md, "Transport"). The ticket is sealed with a key derived from `Auth:TicketSecret`,
+lasts 30 seconds and opens one connection. Single use is enforced per node, so a replay that reaches
+another gateway within the lifetime is accepted. A ticket is refused on every route except the hub
+and SSE connects. The secret is base64 of at least 32 bytes, and it
+follows the node role:
+- `Gateway`: required. dotwire refuses to start without it.
+- `All`: optional. When unset, the node generates a random key per process and logs at Information
+  that tickets are valid on that node only.
+- Several `All` nodes behind a balancer must set the same value, or a ticket issued by one fails on
+  another. dotwire cannot detect that case, so the docs require it.
+- Rotation is a config change and a restart on every gateway; set the same new secret on all of them
+  in one step. A connect whose ticket was sealed under the other secret fails with `401`.
+  `@dotwire/client` recovers on its next automatic reconnect. The host SDK SSE streams
+  (`Dotwire.Host`, `@dotwire/host`) retry such a `401` once with a fresh ticket, and end on a
+  second one.
 
 **Multinode routing.** dotwire terminates TLS itself and proxies are TCP passthrough (see
 "Deployment posture"), so a proxy can no longer see request paths. Gateways and API nodes
@@ -231,7 +261,8 @@ the read pool against the primary or a synchronous replica if that window matter
 `AccessLookupBatcher` sends room authorization lookups to `IAccessStore.GetRolesAndMembershipsAsync`,
 a single `unnest` query over `(room_id, user_id)` pairs. A request joins only a batch that has not
 been sent yet, so every decision still comes from a read that started after the request arrived,
-and a batch of one uses the single-row lookup. At most `Dotwire:AuthBatching:MaxInFlight` batches run
+and a batch of one uses the single-row lookup. The hub `Subscribe` checks and the SSE re-check use the
+batcher too, and never the decision cache. At most `Dotwire:AuthBatching:MaxInFlight` batches run
 per node (default `2`, range `1..64`), each with at most `Dotwire:AuthBatching:MaxBatchSize` pairs
 (default `512`, range `1..4096`). The optional REST decision cache (`Dotwire:AuthCacheSeconds`, default
 `0`, range `0..60`) is described under "Concurrency and fanout disciplines." **Shard-key discipline:** every hot-path query includes `room_id`.
@@ -525,9 +556,9 @@ there is no excuse to relax them under schedule pressure.
   typing and presence events are shed so only durable messages can trigger
   disconnect-the-laggard.
 - **Per-route token-bucket rate limits** (`Dotwire:RateLimits`, on by default), keyed per user
-  (`sub`) for the `send`, `read` (history, SSE connect, hub connect, `/audit`), `admin` (every
-  `/admin` route, including DSAR and retention) and `hub` (Subscribe/Unsubscribe — typing keeps
-  its own separate cooldown, unaffected by this bucket) buckets. Requests without a valid token
+  (`sub`) for the `send`, `read` (history, ticket request, SSE connect, hub connect, `/audit`),
+  `admin` (every `/admin` route, including DSAR and retention) and `hub` (Subscribe/Unsubscribe —
+  typing keeps its own separate cooldown, unaffected by this bucket) buckets. Requests without a valid token
   share a per-client-IP `Unauthenticated` bucket that runs after authentication and before
   authorization, so bad-token floods are limited too (behind a proxy every client shares the
   proxy's IP; size that bucket accordingly). Request bodies are capped at
@@ -598,12 +629,16 @@ there is no excuse to relax them under schedule pressure.
     from `tls/certs.sh`. Client tooling must speak `X25519MLKEM768` too: macOS's system `curl`
     (LibreSSL) can't connect, so use a curl built on OpenSSL 3.5+ (for example Homebrew's) or run
     curl in a container.
-  - Browsers cannot set headers on a WebSocket upgrade, so the SignalR client sends its JWT as
-    `?access_token=`; dotwire accepts a query token only on `GET /hub/rooms` and
-    `GET /rooms/{uuid}/events`, never when an `Authorization` header is present. dotwire's own
-    traces never record it (`TraceScrubber` drops `url.query` and `url.full`, and the ASP.NET Core
-    instrumentation redacts query values). Keep token TTLs short and keep URL logging off (or
-    scrubbed) at anything else in the path.
+  - Browsers cannot set headers on a WebSocket upgrade, so `@dotwire/client` sends a connect ticket
+    as `?access_token=`. The access token itself goes only in the `Authorization` header of
+    `POST /realtime/ticket` (AUTH.md, "Transport"). dotwire accepts a query credential only on
+    `GET /hub/rooms` and `GET /rooms/{uuid}/events`, never when an `Authorization` header is
+    present, and a raw token there is refused unless `Auth:AllowTokenConnects=true` (deprecated,
+    removed in v0.8.0). dotwire's own traces never record it (`TraceScrubber` drops `url.query` and
+    `url.full`, and the ASP.NET Core instrumentation redacts query values), and its logs never
+    include request URLs (`LogSwitches` holds `Microsoft.AspNetCore.Hosting.Diagnostics` at
+    `Warning` regardless of configuration). Keep ticket and token lifetimes short and keep URL
+    logging off (or scrubbed) at anything else in the path.
 - **CORS is an allowlist.** Set `Cors:AllowedOrigins` to the host app's origins; with no list
   configured dotwire allows any origin but never sends `Access-Control-Allow-Credentials`
   (authentication is bearer-only). Set `AllowedHosts` to the real host names as well.
@@ -614,18 +649,28 @@ there is no excuse to relax them under schedule pressure.
 - **Server GC with DATAS**, plus raised file-descriptor limits and socket backlog, documented
   in deployment docs and set in the compose file. WHY: connection-dense workloads need GC and
   OS limits tuned away from their interactive-workload defaults.
+- **Kestrel inline scheduling stays off.** `Dotwire:Kestrel:PreferInlineScheduling` (default
+  `false`) runs socket continuations on Kestrel's I/O threads; one slow handler then stalls every
+  other connection on that thread, so enable it only after measuring a gain on your own workload.
 - **L4/TCP passthrough load-balancer guidance.** WHY: WebSockets-only with no sticky sessions
   permits a dumb TCP proxy, which minimizes per-connection proxy overhead compared to an L7
   proxy terminating and inspecting every connection. Both bundled HAProxy configs run in
   `mode tcp`: `haproxy.cfg` (plain dev cluster) gives each role its own port, and
   `haproxy.tls.cfg` routes on the SNI hostname (see "Realtime and node roles").
 
-**Expected effect:** these disciplines move the per-node ceiling from a naive ~50k toward
-roughly **100,000–200,000 concurrent connections per node** (PRODUCT.md's scale contract), and
-make horizontal scale genuinely linear — the interest-based backplane, stateless nodes, and the
-role flag mean adding nodes adds capacity without adding coordination overhead, up to a modest
-cluster's roughly 1–2 million concurrent connections and 5,000–10,000 messages per second
-sustained.
+**Expected effect:** these disciplines make horizontal scale genuinely linear — the interest-based
+backplane, stateless nodes, and the role flag mean adding nodes adds capacity without adding
+coordination overhead, up to a modest cluster's 5,000–10,000 messages per second sustained.
+Connection density is stated from measurements, not from the scale contract. On the 0.7.1 image,
+measured on a 2-CPU Docker VM with 5,000 idle hub connections and Info logging off, a 256s token in
+the URL cost about 320 KB per connection and the same token in an `Authorization` header about
+229 KB. On the shipped 0.7.2 AOT image, on the same 2-CPU Docker VM with 5,000 connections, a ticket
+connection costs 50–54 KB (52 KB with the ticket in the query, 50 KB in the query and subscribed,
+54 KB in the header), and a raw token on the deprecated switch about 319 KB. The 0.4.1 RS256 baseline
+was 44–53 KB per subscribed connection, and 2.2 GB at 50,000 connections on the benchmark box; the
+target for tickets was at most 1.2x that baseline. The 50,000-connection figures for the 0.7.x
+credentials are projections from the per-connection numbers, not runs, and the small VM means the
+ratios matter more than the absolute values.
 
 ## What "sent" means
 

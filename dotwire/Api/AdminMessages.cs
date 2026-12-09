@@ -28,6 +28,7 @@ public static partial class Admin
             MessageCipher cipher,
             [FromKeyedServices(PostgresDataSources.Write)] NpgsqlDataSource writeDataSource,
             INatsJSContext js,
+            [FromKeyedServices(JetStreamGroupCommitter.Rooms)] JetStreamGroupCommitter committer,
             INatsConnection nats,
             AuditPublisher auditPublisher,
             PresendWebhookClient presendClient,
@@ -73,7 +74,7 @@ public static partial class Admin
             try
             {
                 published = await MessagePublisher.PublishDurableAsync(
-                    roomId, senderId, plaintext, cipher, js, natsOptions.Value, metrics, http.RequestAborted);
+                    roomId, senderId, plaintext, cipher, committer, natsOptions.Value, metrics, http.RequestAborted);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

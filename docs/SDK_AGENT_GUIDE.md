@@ -70,6 +70,8 @@ const ack = await room.sendMessage('Hello');
 
 Sends go over the open hub connection by default (`hubSend`), with REST as the fallback. When dotwire's gateways and API nodes have separate hostnames, also pass `realtimeUrl` (the gateway hostname); the host SDKs take `realtimeUrl` / `RealtimeUrl` for their SSE stream in the same way.
 
+Hand-written clients must request a connect ticket before every hub or SSE connect. Send the access token to `POST /realtime/ticket` in `Authorization: Bearer`, then open the connection with the returned `ticket` in `Authorization: Bearer` (or `?access_token=` for a browser WebSocket). A ticket lasts 30 seconds and works once, so request a fresh one for every connect and reconnect. A raw access token on a connect is refused unless the server sets the deprecated `Auth__AllowTokenConnects=true`.
+
 Use `ack.seq` as the room message's ordering token. A send acknowledgement means JetStream accepted the message; history may lag briefly. `getParticipants()` is a membership list, not a presence snapshot. Presence events describe who is currently connected.
 
 ## `@dotwire/react` (React member client)

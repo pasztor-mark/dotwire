@@ -71,7 +71,6 @@ public class RealtimeFanoutUnitTests
         await interestManager.SubscribeAsync(RoomId, "conn-1", "user-1");
 
         var hub = new RoomHub(
-            new FakeAccessStore(),
             interestManager,
             new PresenceCoalescer(nats, Options.Create(new NatsOptions { Enabled = false }), NullLogger<PresenceCoalescer>.Instance),
             new TypingThrottle(),
@@ -104,7 +103,6 @@ public class RealtimeFanoutUnitTests
         }));
         Assert.True(sendLimiter.TryAcquire("user-1", out _));
         var hub = new RoomHub(
-            new FakeAccessStore(),
             CreateInterestManager(nats),
             new PresenceCoalescer(nats, disabled, NullLogger<PresenceCoalescer>.Instance),
             new TypingThrottle(),
@@ -220,6 +218,39 @@ public class RealtimeFanoutUnitTests
         var evt = await reader.ReadAsync(TestContext.Current.CancellationToken).AsTask().WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         Assert.Equal("erased", evt.EventName);
         Assert.Equal(data, evt.Data);
+    }
+
+    [Fact]
+    public async Task LiveMessage_ReachesAnSseListener()
+    {
+        var nats = DispatchProxy.Create<INatsConnection, SubjectSubscribingNats>();
+        var subjects = ((SubjectSubscribingNats)(object)nats).Subjects;
+        var cipher = new MessageCipher(Options.Create(new EncryptionOptions { ActiveKeyId = "k1", Keys = { ["k1"] = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)) } }));
+        var interestManager = new RoomInterestManager(
+            nats,
+            new RoomHubLifetimeManager(NullLogger<DefaultHubLifetimeManager<RoomHub>>.Instance),
+            cipher,
+            new PresenceCoalescer(nats, Options.Create(new NatsOptions { Enabled = false }), NullLogger<PresenceCoalescer>.Instance),
+            Options.Create(new NatsOptions { Enabled = true }),
+            NullLogger<RoomInterestManager>.Instance,
+            TestMetrics.Create().Metrics,
+            AccessWindowTests.Disabled());
+        var ct = TestContext.Current.CancellationToken;
+        var (reader, _) = await interestManager.RegisterSseConnectionAsync(RoomId, "sse-1", "user-1", bufferSize: 8);
+        Channel<NatsMsg<byte[]>> channel;
+        lock (subjects)
+            channel = subjects[$"room.{RoomId}.live"];
+        var live = JsonSerializer.SerializeToUtf8Bytes(
+            new RoomLiveMessage(RoomId, 2, "user-2", DateTimeOffset.UtcNow, "k1", cipher.Encrypt("hello"u8, RoomId, "user-2")),
+            DotwireJsonContext.Default.RoomLiveMessage);
+        await channel.Writer.WriteAsync(new NatsMsg<byte[]>($"room.{RoomId}.live", null, 0, null, live, null, default), ct);
+
+        var evt = await reader.ReadAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Equal("message", evt.EventName);
+        Assert.Equal(2UL, evt.Id);
+        var payload = JsonSerializer.Deserialize(evt.Data, DotwireJsonContext.Default.SseMessagePayload)!;
+        Assert.Equal("hello", payload.Content);
+        Assert.False(payload.Replayed);
     }
 
     [Fact]

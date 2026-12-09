@@ -14,7 +14,6 @@ namespace Dotwire.Realtime;
 
 [Authorize]
 public sealed class RoomHub(
-    IAccessStore accessStore,
     RoomInterestManager interestManager,
     PresenceCoalescer presenceCoalescer,
     TypingThrottle typingThrottle,
@@ -56,7 +55,7 @@ public sealed class RoomHub(
             throw new HubException("Unauthorized");
 
         var ct = Context.ConnectionAborted;
-        var (role, isMember) = await accessStore.GetRoleAndMembershipAsync(roomId, sub, ct);
+        var (role, isMember) = await roomAccess.LookupAsync(roomId, sub, ct);
         if (role != claimedRole || !isMember)
             throw new HubException("Forbidden");
 
@@ -88,7 +87,7 @@ public sealed class RoomHub(
         bool stillMember;
         try
         {
-            stillMember = await accessStore.IsMemberAsync(roomId, sub, ct);
+            stillMember = await roomAccess.IsMemberAsync(roomId, sub, ct);
         }
         catch
         {

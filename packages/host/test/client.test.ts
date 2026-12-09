@@ -686,7 +686,10 @@ test('fetchAsUser signs once per user and role, even for concurrent calls', asyn
 });
 
 test('streamRoomEvents connects to realtimeUrl while REST stays on baseUrl', async () => {
-  const { fetchImpl, calls } = createFakeFetch((call) => (call.url.includes('/events') ? jsonRes(404, {}) : jsonRes(200, [])));
+  const { fetchImpl, calls } = createFakeFetch((call) => {
+    if (call.url.endsWith('/realtime/ticket')) return jsonRes(200, { ticket: 'dwt1.test' });
+    return call.url.includes('/events') ? jsonRes(404, {}) : jsonRes(200, []);
+  });
   const client = new DotwireHostClient(baseConfig({ fetch: fetchImpl, realtimeUrl: 'https://rt.dotwire.test/' }));
   const room = '11111111-1111-4111-8111-111111111111';
 
@@ -699,8 +702,54 @@ test('streamRoomEvents connects to realtimeUrl while REST stays on baseUrl', asy
 
   assert.deepEqual(
     calls.map((c) => new URL(c.url).host),
-    ['rt.dotwire.test', 'dotwire.test']
+    ['rt.dotwire.test', 'rt.dotwire.test', 'dotwire.test']
   );
+});
+
+test('createConnectTicket returns the ticket', async () => {
+  const { fetchImpl, calls } = createFakeFetch(() => jsonRes(200, { ticket: 'dwt1.abc' }));
+  const client = new DotwireHostClient(baseConfig({ fetch: fetchImpl }));
+
+  assert.equal(await client.createConnectTicket('alice'), 'dwt1.abc');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'POST');
+  assert.ok(calls[0].url.endsWith('/realtime/ticket'));
+  assert.ok(calls[0].headers.authorization.startsWith('Bearer eyJ'));
+  assert.equal(decodeJwt(bearerToken(calls[0]))['dw:role'], 'member');
+});
+
+test('createConnectTicket mints the requested role', async () => {
+  const { fetchImpl, calls } = createFakeFetch(() => jsonRes(200, { ticket: 'dwt1.abc' }));
+  const client = new DotwireHostClient(baseConfig({ fetch: fetchImpl }));
+
+  await client.createConnectTicket('alice', { role: 'admin' });
+  assert.equal(decodeJwt(bearerToken(calls[0]))['dw:role'], 'admin');
+});
+
+test('createConnectTicket goes to realtimeUrl', async () => {
+  const { fetchImpl, calls } = createFakeFetch(() => jsonRes(200, { ticket: 'dwt1.abc' }));
+  const client = new DotwireHostClient(baseConfig({ fetch: fetchImpl, realtimeUrl: 'https://rt.dotwire.test/' }));
+
+  await client.createConnectTicket('alice');
+  assert.equal(new URL(calls[0].url).host, 'rt.dotwire.test');
+});
+
+test('createConnectTicket rejects on 404', async () => {
+  const { fetchImpl } = createFakeFetch(() => jsonRes(404, {}));
+  const client = new DotwireHostClient(baseConfig({ fetch: fetchImpl }));
+
+  await assert.rejects(
+    () => client.createConnectTicket('alice'),
+    (err: unknown) => err instanceof DotwireApiError && err.status === 404
+  );
+});
+
+test('createConnectTicket rejects a 200 without a ticket', async () => {
+  for (const body of [{}, { ticket: '' }, { ticket: null }, { ticket: 5 }]) {
+    const { fetchImpl } = createFakeFetch(() => jsonRes(200, body));
+    const client = new DotwireHostClient(baseConfig({ fetch: fetchImpl }));
+    await assert.rejects(() => client.createConnectTicket('alice'), DotwireApiError);
+  }
 });
 
 test('fetchAsUser token carries dw:actor = adminUserId', async () => {

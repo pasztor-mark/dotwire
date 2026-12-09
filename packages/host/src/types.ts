@@ -84,7 +84,10 @@ export interface HistoryMessage {
   seq: number;
   time: string;
   senderId: string;
-  content: string;
+  /** `null` when `undecryptable` is set. */
+  content: string | null;
+  /** The stored message exists but its encryption key is not configured on the server, so its content cannot be read. */
+  undecryptable?: boolean;
 }
 
 export interface RoomHistoryResponse {
@@ -272,7 +275,7 @@ export interface TokenResponseOptions {
 
 /** Discriminated union of everything `GET /rooms/{roomId}/events` can emit (spec §3.9). */
 export type RoomEvent =
-  | { type: 'message'; roomId: string; seq: number; senderId: string; time: string; content: string; replayed?: boolean }
+  | { type: 'message'; roomId: string; seq: number; senderId: string; time: string; content: string | null; replayed?: boolean; undecryptable?: boolean }
   | { type: 'retracted'; roomId: string; seq: number }
   | { type: 'erased'; roomId: string; mode: 'anonymize' | 'delete'; seqs: number[] }
   | { type: 'typing'; roomId: string; userId: string; isTyping: boolean }

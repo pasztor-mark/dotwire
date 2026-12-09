@@ -23,6 +23,7 @@ public class RoomAccessFilterLookupTests(WebApplicationFactory<Program> factory)
             b.UseSetting("Dotwire:AuthBatching:Enabled", batching ? "true" : "false");
             b.UseSetting("Dotwire:AuthCacheSeconds", cacheSeconds.ToString());
             if (role is not null) b.UseSetting("Dotwire:Role", role);
+            b.UseSetting("Auth:TicketSecret", TestTickets.Secret);
         });
         return (app, store);
     }

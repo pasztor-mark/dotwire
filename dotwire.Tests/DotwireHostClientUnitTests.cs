@@ -329,6 +329,321 @@ public class DotwireHostClientUnitTests
         Assert.Equal(DotwireHostOptions.DefaultAdminUserId, claims.GetProperty("dw:actor").GetString());
     }
 
+    internal static bool IsTicketRequest(HttpRequestMessage req) => req.RequestUri!.AbsolutePath == "/realtime/ticket";
+
+    internal static HttpResponseMessage TicketResponse() => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent("""{"ticket":"dwt1.test"}""", Encoding.UTF8, "application/json"),
+    };
+
+    private static async Task<List<(HttpMethod Method, string Path, string Auth)>> StreamOnce(
+        DotwireHostClient client, StubHandler handler, Func<HttpRequestMessage, HttpResponseMessage> respond)
+    {
+        var calls = new List<(HttpMethod Method, string Path, string Auth)>();
+        handler.Respond(req =>
+        {
+            calls.Add((req.Method, req.RequestUri!.AbsolutePath, req.Headers.Authorization!.ToString()));
+            return respond(req);
+        });
+
+        await Assert.ThrowsAsync<DotwireApiException>(async () =>
+        {
+            await foreach (var _ in client.StreamEventsAsync(Guid.NewGuid(), "user-1", new StreamOptions { AutoResume = false }, Ct)) { }
+        });
+
+        return calls;
+    }
+
+    [Fact]
+    public async Task CreateConnectTicket_ReturnsTheTicket()
+    {
+        var (client, handler) = MakeClient();
+        HttpRequestMessage? seen = null;
+        handler.Respond(req =>
+        {
+            seen = req;
+            return MakeResponse(HttpStatusCode.OK, """{"ticket":"dwt1.abc"}""");
+        });
+
+        var ticket = await client.CreateConnectTicketAsync("user-1", ct: Ct);
+
+        Assert.Equal("dwt1.abc", ticket);
+        Assert.Equal(HttpMethod.Post, seen!.Method);
+        Assert.Equal("/realtime/ticket", seen.RequestUri!.AbsolutePath);
+        Assert.StartsWith("Bearer eyJ", seen.Headers.Authorization!.ToString());
+    }
+
+    [Fact]
+    public async Task CreateConnectTicket_GoesToRealtimeUrl()
+    {
+        var (client, handler) = MakeClient(realtimeUrl: new Uri("https://rt.example"));
+        string? host = null;
+        handler.Respond(req =>
+        {
+            host = req.RequestUri!.Host;
+            return TicketResponse();
+        });
+
+        await client.CreateConnectTicketAsync("user-1", ct: Ct);
+
+        Assert.Equal("rt.example", host);
+    }
+
+    [Fact]
+    public async Task CreateConnectTicket_ThrowsOn404()
+    {
+        var (client, handler) = MakeClient();
+        handler.Respond(_ => MakeResponse(HttpStatusCode.NotFound, null));
+
+        var ex = await Assert.ThrowsAsync<DotwireApiException>(() => client.CreateConnectTicketAsync("user-1", ct: Ct));
+
+        Assert.Equal(HttpStatusCode.NotFound, ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task SseStream_SendsATicket()
+    {
+        var (client, handler) = MakeClient();
+
+        var calls = await StreamOnce(client, handler, req => IsTicketRequest(req) ? TicketResponse() : MakeResponse(HttpStatusCode.NotFound, null));
+
+        Assert.Collection(calls,
+            c =>
+            {
+                Assert.Equal(HttpMethod.Post, c.Method);
+                Assert.Equal("/realtime/ticket", c.Path);
+            },
+            c =>
+            {
+                Assert.Equal(HttpMethod.Get, c.Method);
+                Assert.EndsWith("/events", c.Path);
+                Assert.Equal("Bearer dwt1.test", c.Auth);
+            });
+    }
+
+    [Fact]
+    public async Task SseStream_FallsBackToTheToken_On404()
+    {
+        var (client, handler) = MakeClient();
+
+        var calls = await StreamOnce(client, handler, _ => MakeResponse(HttpStatusCode.NotFound, null));
+
+        var get = Assert.Single(calls, c => c.Path.EndsWith("/events"));
+        Assert.Equal(HttpMethod.Get, get.Method);
+        Assert.StartsWith("Bearer eyJ", get.Auth);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task SseStream_DoesNotFallBack_On401(HttpStatusCode status)
+    {
+        var (client, handler) = MakeClient();
+        var calls = new List<string>();
+        handler.Respond(req =>
+        {
+            calls.Add(req.RequestUri!.AbsolutePath);
+            return IsTicketRequest(req) ? MakeResponse(status, null) : TicketResponse();
+        });
+
+        var ex = await Assert.ThrowsAsync<DotwireApiException>(async () =>
+        {
+            await foreach (var _ in client.StreamEventsAsync(Guid.NewGuid(), "user-1", new StreamOptions { AutoResume = false }, Ct)) { }
+        });
+
+        Assert.Equal(status, ex.StatusCode);
+        Assert.DoesNotContain(calls, p => p.EndsWith("/events"));
+    }
+
+    [Fact]
+    public async Task SseStream_RoleRetry_RequestsANewTicket()
+    {
+        var (client, handler) = MakeClient();
+
+        var calls = await StreamOnce(client, handler, req =>
+        {
+            if (IsTicketRequest(req))
+                return TicketResponse();
+            if (req.RequestUri!.AbsolutePath.StartsWith("/admin/"))
+                return MakeResponse(HttpStatusCode.OK, """{"userId":"user-1","role":"auditor"}""");
+            return MakeResponse(HttpStatusCode.Forbidden, null);
+        });
+
+        Assert.Equal(2, calls.Count(c => c.Method == HttpMethod.Post && c.Path == "/realtime/ticket"));
+        Assert.Equal(2, calls.Count(c => c.Method == HttpMethod.Get && c.Path.EndsWith("/events")));
+    }
+
+    [Fact]
+    public async Task CreateConnectTicket_ThrowsOnAnEmptyTicket()
+    {
+        var (client, handler) = MakeClient();
+        handler.Respond(_ => MakeResponse(HttpStatusCode.OK, """{"ticket":""}"""));
+
+        var ex = await Assert.ThrowsAsync<DotwireApiException>(() => client.CreateConnectTicketAsync("user-1", ct: Ct));
+
+        Assert.Equal("empty_response", ex.ErrorCode);
+    }
+
+    [Fact]
+    public async Task SseStream_Retries401OnceWithAFreshTicket()
+    {
+        var (client, handler) = MakeClient();
+
+        var calls = await StreamOnce(client, handler, req =>
+            IsTicketRequest(req) ? TicketResponse() : MakeResponse(HttpStatusCode.Unauthorized, null));
+
+        Assert.Equal(2, calls.Count(c => c.Method == HttpMethod.Post && c.Path == "/realtime/ticket"));
+        Assert.Equal(2, calls.Count(c => c.Method == HttpMethod.Get && c.Path.EndsWith("/events")));
+    }
+
+    [Fact]
+    public async Task SseStream_ConnectsAfterOne401()
+    {
+        var (client, handler) = MakeClient();
+        var roomId = Guid.NewGuid();
+        var gets = 0;
+        handler.Respond(req =>
+        {
+            if (IsTicketRequest(req))
+                return TicketResponse();
+            return ++gets == 1
+                ? MakeResponse(HttpStatusCode.Unauthorized, null)
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($"event: revoked\ndata: {{\"roomId\":\"{roomId}\"}}\n\n") };
+        });
+
+        var events = new List<RoomEvent>();
+        await foreach (var evt in client.StreamEventsAsync(roomId, "user-1", new StreamOptions { AutoResume = false }, Ct))
+            events.Add(evt);
+
+        Assert.IsType<RevokedEvent>(Assert.Single(events));
+        Assert.Equal(2, gets);
+    }
+
+    [Fact]
+    public async Task SseStream_DoesNotRetry401_OnTheTokenFallback()
+    {
+        var (client, handler) = MakeClient();
+
+        var calls = await StreamOnce(client, handler, req =>
+            MakeResponse(IsTicketRequest(req) ? HttpStatusCode.NotFound : HttpStatusCode.Unauthorized, null));
+
+        Assert.Single(calls, c => c.Method == HttpMethod.Get);
+    }
+
+    [Fact]
+    public async Task SseStream_RoleRetry_SecondTicketCarriesTheResolvedRole()
+    {
+        var (client, handler) = MakeClient();
+        var ticketRoles = new List<string?>();
+        handler.Respond(req =>
+        {
+            if (IsTicketRequest(req))
+            {
+                ticketRoles.Add(DecodeClaims(req).GetProperty("dw:role").GetString());
+                return TicketResponse();
+            }
+            if (req.RequestUri!.AbsolutePath.StartsWith("/admin/"))
+                return MakeResponse(HttpStatusCode.OK, """{"userId":"user-1","role":"auditor"}""");
+            return MakeResponse(HttpStatusCode.Forbidden, null);
+        });
+
+        await Assert.ThrowsAsync<DotwireApiException>(async () =>
+        {
+            await foreach (var _ in client.StreamEventsAsync(Guid.NewGuid(), "user-1", new StreamOptions { AutoResume = false }, Ct)) { }
+        });
+
+        Assert.Equal(["member", "auditor"], ticketRoles);
+    }
+
+    private static HttpResponseMessage Sse(string body) => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(body, Encoding.UTF8, "text/event-stream"),
+    };
+
+    [Fact]
+    public async Task SseStream_AutoResume_RequestsAFreshTicketPerPass()
+    {
+        var (client, handler) = MakeClient();
+        var roomId = Guid.NewGuid();
+        var tickets = 0;
+        var getAuths = new List<string>();
+        handler.Respond(req =>
+        {
+            if (IsTicketRequest(req))
+                return MakeResponse(HttpStatusCode.OK, $$"""{"ticket":"dwt1.t{{++tickets}}"}""");
+            getAuths.Add(req.Headers.Authorization!.ToString());
+            return Sse(getAuths.Count == 1 ? "" : $"event: revoked\ndata: {{\"roomId\":\"{roomId}\"}}\n\n");
+        });
+
+        await foreach (var _ in client.StreamEventsAsync(roomId, "user-1", ct: Ct)) { }
+
+        Assert.Equal(["Bearer dwt1.t1", "Bearer dwt1.t2"], getAuths);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task SseStream_AutoResume_RetriesATicketFailure_WithoutSendingTheToken(HttpStatusCode status)
+    {
+        var (client, handler) = MakeClient();
+        var roomId = Guid.NewGuid();
+        var tickets = 0;
+        var getAuths = new List<string>();
+        handler.Respond(req =>
+        {
+            if (IsTicketRequest(req))
+                return ++tickets == 1 ? MakeResponse(status, null) : TicketResponse();
+            getAuths.Add(req.Headers.Authorization!.ToString());
+            return Sse($"event: revoked\ndata: {{\"roomId\":\"{roomId}\"}}\n\n");
+        });
+
+        await foreach (var _ in client.StreamEventsAsync(roomId, "user-1", ct: Ct)) { }
+
+        Assert.Equal(2, tickets);
+        Assert.Equal(["Bearer dwt1.test"], getAuths);
+    }
+
+    [Fact]
+    public async Task ExportRoomHistory_KeepsUndecryptableMessagesAsPlaceholders()
+    {
+        var (client, handler) = MakeClient();
+        var roomId = Guid.NewGuid();
+        handler.Respond(_ => MakeResponse(HttpStatusCode.OK, $$"""
+            {"roomId":"{{roomId}}","hasMore":false,"messages":[
+              {"seq":1,"time":"2026-01-01T00:00:00Z","senderId":"a","content":"hi"},
+              {"seq":2,"time":"2026-01-01T00:00:01Z","senderId":"a","content":null,"undecryptable":true}]}
+            """));
+        using var output = new MemoryStream();
+
+        var count = await client.ExportRoomHistoryAsync(roomId, "user-1", output, Ct);
+
+        Assert.Equal(2, count);
+        var lines = Encoding.UTF8.GetString(output.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal("""{"seq":1,"time":"2026-01-01T00:00:00+00:00","senderId":"a","content":"hi"}""", lines[0]);
+        Assert.Equal("""{"seq":2,"time":"2026-01-01T00:00:01+00:00","senderId":"a","content":null,"undecryptable":true}""", lines[1]);
+    }
+
+    [Fact]
+    public async Task SseStream_ParsesAnUndecryptableReplayedMessage()
+    {
+        var (client, handler) = MakeClient();
+        var roomId = Guid.NewGuid();
+        handler.Respond(req => IsTicketRequest(req)
+            ? TicketResponse()
+            : Sse($"event: message\ndata: {{\"roomId\":\"{roomId}\",\"seq\":4,\"senderId\":\"a\",\"time\":\"2026-01-01T00:00:00Z\",\"content\":null,\"replayed\":true,\"undecryptable\":true}}\n\n" +
+                  $"event: revoked\ndata: {{\"roomId\":\"{roomId}\"}}\n\n"));
+
+        var events = new List<RoomEvent>();
+        await foreach (var evt in client.StreamEventsAsync(roomId, "user-1", ct: Ct))
+            events.Add(evt);
+
+        var message = Assert.IsType<MessageEvent>(events[0]);
+        Assert.True(message.Undecryptable);
+        Assert.Null(message.Content);
+        Assert.Equal(4UL, message.Seq);
+    }
+
     [Fact]
     public async Task GetAccessLogAsync_BuildsQueryAndUsesAuditorToken()
     {
@@ -678,8 +993,10 @@ public class DotwireHostClientUnitTests
             $"data: {{\"roomId\":\"{roomId}\"}}\n\n";
 
         var callCount = 0;
-        handler.Respond(_ =>
+        handler.Respond(req =>
         {
+            if (IsTicketRequest(req))
+                return TicketResponse();
             callCount++;
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
@@ -717,8 +1034,10 @@ public class DotwireHostClientUnitTests
             "event: revoked\n" +
             $"data: {{\"roomId\":\"{roomId}\"}}\n\n";
 
-        handler.Respond(_ =>
+        handler.Respond(req =>
         {
+            if (IsTicketRequest(req))
+                return TicketResponse();
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StreamContent(new MemoryStream(Encoding.UTF8.GetBytes(sse))),
@@ -746,6 +1065,8 @@ public class DotwireHostClientUnitTests
 
         handler.Respond(req =>
         {
+            if (IsTicketRequest(req))
+                return TicketResponse();
             attempts.Add(req.Headers.TryGetValues("Last-Event-ID", out var v) ? v.First() : null);
             string sse;
             if (attempts.Count == 1)
@@ -1182,7 +1503,9 @@ public class DotwireHostClientSecurityTests
             "event: message\ndata: {not json\n\n" +
             $"event: message\ndata: {{\"roomId\":\"{roomId}\",\"seq\":2,\"senderId\":\"a\",\"time\":\"2026-01-01T00:00:00Z\",\"content\":\"ok\",\"replayed\":false}}\n\n" +
             $"event: revoked\ndata: {{\"roomId\":\"{roomId}\"}}\n\n";
-        handler.Respond(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sse) });
+        handler.Respond(req => DotwireHostClientUnitTests.IsTicketRequest(req)
+            ? DotwireHostClientUnitTests.TicketResponse()
+            : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sse) });
 
         var events = new List<RoomEvent>();
         await foreach (var evt in client.StreamEventsAsync(roomId, "user-1", new StreamOptions(), Ct))

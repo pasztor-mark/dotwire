@@ -1,7 +1,8 @@
 {
   "name": "@dotwire/host",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Server-side SDK for dotwire: mint tokens, manage roles and membership, send/inject/redact messages, read audit logs, and run moderation, all from a host backend.",
+  "homepage": "https://dotwire.dev",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/pasztor-mark/dotwire.git",

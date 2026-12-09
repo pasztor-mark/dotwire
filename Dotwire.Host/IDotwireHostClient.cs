@@ -33,6 +33,7 @@ public interface IDotwireHostClient
     Task<RoomHistory> GetMessagesAsync(Guid roomId, string asUserId, HistoryQuery? query = null, CancellationToken ct = default);
     Task<long> ExportRoomHistoryAsync(Guid roomId, string asUserId, Stream destination, CancellationToken ct = default);
     IAsyncEnumerable<RoomEvent> StreamEventsAsync(Guid roomId, string asUserId, StreamOptions? options = null, CancellationToken ct = default);
+    Task<string> CreateConnectTicketAsync(string userId, string? role = null, CancellationToken ct = default);
     Task<RedactMessageResult> RedactMessageAsync(Guid roomId, ulong seq, CancellationToken ct = default);
     Task<RedactMessageResult> EmergencyDeleteMessageAsync(Guid roomId, ulong seq, EmergencyDeletionReason reason, CancellationToken ct = default);
 

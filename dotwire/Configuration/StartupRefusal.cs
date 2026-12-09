@@ -35,3 +35,5 @@ public static class StartupRefusal
         return false;
     }
 }
+
+public sealed class StartupRefusedException(string reason) : InvalidOperationException(reason);

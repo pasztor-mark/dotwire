@@ -105,6 +105,65 @@ public class ComposeFileTests
     }
 
     [Fact]
+    public void KestrelSchedulingKey_PassedThroughOnEveryDotwireService()
+    {
+        const string entry = "Dotwire__Kestrel__PreferInlineScheduling: \"${Dotwire__Kestrel__PreferInlineScheduling:-false}\"";
+
+        foreach (var file in new[] { "compose.yaml", "compose.multinode.yaml" })
+        {
+            var lines = File.ReadAllLines(Path.Combine(RepoRoot(), file));
+            var services = lines.Count(l => l.Contains("Dotwire__Encryption__ActiveKeyId:"));
+
+            Assert.True(services >= 1, $"{file} has no dotwire service");
+            Assert.Equal(services, lines.Count(l => l.Contains(entry)));
+        }
+    }
+
+    [Fact]
+    public void EnvExample_ListsKestrelSchedulingKey()
+    {
+        var lines = File.ReadAllLines(Path.Combine(RepoRoot(), ".env.example"));
+        Assert.Contains(lines, l => l.StartsWith("# Dotwire__Kestrel__PreferInlineScheduling=false"));
+    }
+
+    [Fact]
+    public void DefaultComposeFiles_KeepTheirDefaults()
+    {
+        foreach (var file in new[] { "compose.yaml", "compose.multinode.yaml" })
+        {
+            var text = File.ReadAllText(Path.Combine(RepoRoot(), file));
+
+            Assert.Contains("DOTNET_GCDynamicAdaptationMode: \"1\"", text);
+            Assert.Contains("${Dotwire__AuthBatching__Enabled:-false}", text);
+            Assert.Contains("${Dotwire__Kestrel__PreferInlineScheduling:-false}", text);
+            Assert.Contains("${Nats__GroupCommit__Enabled:-false}", text);
+            Assert.DoesNotContain("PreferInlineScheduling: \"true\"", text);
+        }
+    }
+
+    [Fact]
+    public void GroupCommitKey_PassedThroughOnEveryDotwireService()
+    {
+        const string entry = "Nats__GroupCommit__Enabled: \"${Nats__GroupCommit__Enabled:-false}\"";
+
+        foreach (var file in new[] { "compose.yaml", "compose.multinode.yaml" })
+        {
+            var lines = File.ReadAllLines(Path.Combine(RepoRoot(), file));
+            var services = lines.Count(l => l.Contains("Dotwire__Encryption__ActiveKeyId:"));
+
+            Assert.True(services >= 1, $"{file} has no dotwire service");
+            Assert.Equal(services, lines.Count(l => l.Contains(entry)));
+        }
+    }
+
+    [Fact]
+    public void EnvExample_ListsGroupCommitKey()
+    {
+        var lines = File.ReadAllLines(Path.Combine(RepoRoot(), ".env.example"));
+        Assert.Contains(lines, l => l.StartsWith("# Nats__GroupCommit__Enabled=false"));
+    }
+
+    [Fact]
     public void EnvExample_ListsCompressionKey()
     {
         var lines = File.ReadAllLines(Path.Combine(RepoRoot(), ".env.example"));
@@ -174,6 +233,35 @@ public class ComposeFileTests
         Assert.Contains(lines, l => l.StartsWith("# Dotwire__AuthBatching__MaxInFlight=2"));
         Assert.Contains(lines, l => l.StartsWith("# Dotwire__AuthBatching__MaxBatchSize=512"));
         Assert.Contains(lines, l => l.StartsWith("# Dotwire__AuthCacheSeconds=0"));
+    }
+
+    [Fact]
+    public void EnvExample_ListsConnectTicketKeys()
+    {
+        var lines = File.ReadAllLines(Path.Combine(RepoRoot(), ".env.example"));
+
+        Assert.Contains(lines, l => l.StartsWith("# Auth__TicketSecret="));
+        Assert.Contains(lines, l => l.StartsWith("# Auth__AllowTokenConnects=false"));
+    }
+
+    [Fact]
+    public void MultinodeGateways_RequireTheTicketSecret()
+    {
+        var lines = File.ReadAllLines(Path.Combine(RepoRoot(), "compose.multinode.yaml"));
+        var gateways = lines.Count(l => l.Contains("Dotwire__Role: \"Gateway\""));
+        var required = lines.Count(l => l.Contains("Auth__TicketSecret: \"${Auth__TicketSecret:?"));
+
+        Assert.True(gateways >= 2, "compose.multinode.yaml needs at least two gateways");
+        Assert.Equal(gateways, required);
+    }
+
+    [Fact]
+    public void SingleNode_PassesTicketSettingsThrough()
+    {
+        var text = File.ReadAllText(Path.Combine(RepoRoot(), "compose.yaml"));
+
+        Assert.Contains("Auth__TicketSecret: \"${Auth__TicketSecret:-}\"", text);
+        Assert.Contains("Auth__AllowTokenConnects: \"${Auth__AllowTokenConnects:-false}\"", text);
     }
 
     private static string RepoRoot()

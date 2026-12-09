@@ -54,6 +54,8 @@ export interface RoomMessage {
   time: string;
   content: string;
   replayed?: boolean;
+  /** History only: the stored message exists but the server cannot decrypt it (its key is not configured). `content` is then `''`. */
+  undecryptable?: boolean;
 }
 
 export interface MessageRetracted {

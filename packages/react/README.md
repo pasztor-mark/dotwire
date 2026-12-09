@@ -5,7 +5,9 @@ For coding agents adding dotwire to an application, see the [SDK integration gui
 Full documentation: [https://dotwire.dev/docs](https://dotwire.dev/docs)
 
 React hooks and a provider for [`@dotwire/client`](https://www.npmjs.com/package/@dotwire/client), the TypeScript/JavaScript SDK
-for **dotwire**, the high-throughput, self-hosted real-time messaging infrastructure.
+for **dotwire**, the compliance-first, self-hosted chat backend. Every admin and compliance action on the
+server lands in a hash-chained, tamper-evident audit log, and dotwire is post-quantum ready (SLH-DSA
+access tokens, hybrid `X25519MLKEM768` TLS). dotwire is compliance-ready, not certified: it gives you the technical controls, and certification attaches to your deployment ([COMPLIANCE.md](https://github.com/pasztor-mark/dotwire/blob/main/COMPLIANCE.md)).
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](https://github.com/pasztor-mark/dotwire)
 

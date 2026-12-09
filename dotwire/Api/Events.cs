@@ -34,7 +34,7 @@ public static class Events
             IOptions<NatsOptions> natsOptions,
             RoomInterestManager interestManager,
             Dotwire.Realtime.PresenceCoalescer presenceCoalescer,
-            IAccessStore accessStore,
+            RoomAccessCheck roomAccess,
             UserConnectionLimiter connectionLimiter,
             IOptions<SseOptions> sseOptionsAccessor,
             AccessLogPublisher accessLog,
@@ -91,7 +91,7 @@ public static class Events
 
                 (var reader, revoked) = await interestManager.RegisterSseConnectionAsync(roomGuid, connectionId, userId, sseOptions.BufferSize, role, opened);
 
-                if (!await accessStore.IsMemberAsync(roomGuid, userId, http.RequestAborted))
+                if (!await roomAccess.IsMemberAsync(roomGuid, userId, http.RequestAborted))
                 {
                     interestManager.UnregisterSseConnection(roomGuid, connectionId, AccessEvents.Revoked);
                     http.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -132,19 +132,22 @@ public static class Events
                         },
                         async (row, token) =>
                         {
-                            byte[] decrypted;
+                            byte[]? decrypted;
                             try
                             {
                                 decrypted = cipher.Decrypt(row.KeyId, row.Content, roomGuid, row.SenderId);
                             }
                             catch (Exception ex) when (ex is not OperationCanceledException)
                             {
-                                logger.LogError("Failed to decrypt message {Seq} during SSE replay for room {RoomId}: {Error}",
-                                    row.Seq, roomGuid, ex.Message);
-                                return false;
+                                logger.LogError("Failed to decrypt message {Seq} during SSE replay for room {RoomId} (key {KeyId}): {ErrorType}",
+                                    row.Seq, roomGuid, row.KeyId, ex.GetType().Name);
+                                metrics.Undecryptable("sse_replay");
+                                decrypted = null;
                             }
 
-                            var payload = new SseMessagePayload(roomGuid, row.Seq, row.SenderId, row.Time, Encoding.UTF8.GetString(decrypted), Replayed: true);
+                            var payload = decrypted is null
+                                ? new SseMessagePayload(roomGuid, row.Seq, row.SenderId, row.Time, null, Replayed: true, Undecryptable: true)
+                                : new SseMessagePayload(roomGuid, row.Seq, row.SenderId, row.Time, Encoding.UTF8.GetString(decrypted), Replayed: true);
                             var data = JsonSerializer.SerializeToUtf8Bytes(payload, DotwireJsonContext.Default.SseMessagePayload);
                             await WriteEventAsync(http.Response, "message", data, row.Seq, token);
                             return true;
