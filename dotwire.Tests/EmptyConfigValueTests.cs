@@ -22,6 +22,7 @@ public class EmptyConfigValueTests(WebApplicationFactory<Program> factory) : ICl
     [InlineData("Dotwire:MembershipSweepSeconds")]
     [InlineData("Dotwire:Role")]
     [InlineData("Nats:GroupCommit:Enabled")]
+    [InlineData("Nats:Publish:LatencyTargetMs")]
     public async Task EmptyValue_StartsWithDefaults(string key)
     {
         var app = OfflineApp.Create(factory, configure: b => b.UseSetting(key, ""));

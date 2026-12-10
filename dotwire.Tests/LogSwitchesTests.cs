@@ -82,6 +82,15 @@ public class LogSwitchesTests
         Assert.Empty(Emit(true, true));
     }
 
+    [Fact]
+    public void HubDispatcherCategory_IsSilentByDefault() =>
+        Assert.False(Enabled(LogSwitches.HubDispatcherCategory, LogLevel.Critical));
+
+    [Fact]
+    public void HubDispatcherCategory_IsLeftAloneWhenTheOperatorSetsIt() =>
+        Assert.True(Enabled(LogSwitches.HubDispatcherCategory, LogLevel.Error,
+            ($"Logging:LogLevel:{LogSwitches.HubDispatcherCategory}", "Error")));
+
     private static bool Enabled(string category, LogLevel level, params (string Key, string Value)[] settings)
     {
         var config = new ConfigurationBuilder()

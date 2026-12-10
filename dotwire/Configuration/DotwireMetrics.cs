@@ -135,6 +135,10 @@ public sealed class DotwireMetrics
     public void ObserveAuditLockHeld(Func<bool> isHeld) =>
         _meter.CreateObservableGauge("dotwire.audit.writer.lock_held", () => isHeld() ? 1 : 0, "1");
 
+    public void ObserveJetStreamPublish(string stream, Func<long> inFlight) =>
+        _meter.CreateObservableGauge("dotwire.jetstream.publish.in_flight",
+            () => new Measurement<long>(inFlight(), new KeyValuePair<string, object?>("stream", stream)), "{publish}");
+
     public void ObserveSseConnections(Func<long> count) =>
         _meter.CreateObservableGauge("dotwire.sse.active_connections", count, "{connection}");
 

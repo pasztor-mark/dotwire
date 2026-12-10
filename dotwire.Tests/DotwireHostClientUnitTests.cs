@@ -164,6 +164,27 @@ public class DotwireHostClientUnitTests
         Assert.Equal(1, calls);
     }
 
+    [Fact]
+    public async Task SendAsUserAsync_StreamUnavailable_SurfacesRetryAfterWithoutRetry()
+    {
+        var (client, handler) = MakeClient();
+        var calls = 0;
+        handler.Respond(_ =>
+        {
+            calls++;
+            var response = MakeResponse(HttpStatusCode.ServiceUnavailable, """{"error":"stream_unavailable"}""");
+            response.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(1));
+            return response;
+        });
+
+        var ex = await Assert.ThrowsAsync<DotwireApiException>(() =>
+            client.SendAsUserAsync(Guid.NewGuid(), "user-1", "hi", "k1", TestContext.Current.CancellationToken));
+
+        Assert.Equal(DotwireErrorKind.Unavailable, ex.Kind);
+        Assert.Equal(TimeSpan.FromSeconds(1), ex.RetryAfter);
+        Assert.Equal(1, calls);
+    }
+
     // ---- role resolution -------------------------------------------------------
 
     [Fact]

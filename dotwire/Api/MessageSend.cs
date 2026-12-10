@@ -20,6 +20,7 @@ public sealed class MessageSend(
     PresendWebhookClient presend,
     PostSendWebhookService postSend,
     DotwireMetrics metrics,
+    PublishFailureLog publishFailures,
     ILoggerFactory loggerFactory)
 {
     private readonly ILogger _logger = loggerFactory.CreateLogger("Dotwire.Api.Messages");
@@ -28,14 +29,14 @@ public sealed class MessageSend(
         Guid roomId, string senderId, string? content, string? idempotencyKey, string transport, CancellationToken ct)
     {
         var started = Stopwatch.GetTimestamp();
-        var result = await SendCoreAsync(roomId, senderId, content, idempotencyKey, ct);
+        var result = await SendCoreAsync(roomId, senderId, content, idempotencyKey, transport, ct);
         var outcome = result.Rejection is null ? "accepted" : result.Rejection.Code is "stream_unavailable" or "presend_unavailable" ? "unavailable" : "rejected";
         metrics.MessageSend(transport, outcome, Stopwatch.GetElapsedTime(started));
         return result;
     }
 
     private async Task<(SendMessageResponse? Response, SendRejection? Rejection)> SendCoreAsync(
-        Guid roomId, string senderId, string? content, string? idempotencyKey, CancellationToken ct)
+        Guid roomId, string senderId, string? content, string? idempotencyKey, string transport, CancellationToken ct)
     {
         var maxBytes = dotwireOptions.Value.MaxContentBytes;
 
@@ -48,6 +49,9 @@ public sealed class MessageSend(
         var hasKey = !string.IsNullOrEmpty(idempotencyKey);
         if (hasKey && (idempotencyKey!.Length > Messages.MaxIdempotencyKeyLength || !IdValidation.IsValid(idempotencyKey)))
             return (null, new SendRejection("invalid_request", "Idempotency-Key must be 1-128 printable characters"));
+
+        if (committer.IsOverloaded)
+            return Overloaded(transport);
 
         var time = DateTimeOffset.UtcNow;
 
@@ -65,9 +69,13 @@ public sealed class MessageSend(
                 roomId, senderId, plaintext, cipher, committer, nats, natsOptions.Value, _logger, metrics, ct,
                 hasKey ? $"{roomId:N}:{senderId}:{idempotencyKey}" : null);
         }
+        catch (PublishOverloadedException)
+        {
+            return Overloaded(transport);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogError("JetStream publish failed for room {RoomId}: {Error}", roomId, ex.Message);
+            publishFailures.Failed(roomId, ex, injected: false);
             return (null, new SendRejection("stream_unavailable"));
         }
 
@@ -75,5 +83,11 @@ public sealed class MessageSend(
             postSend.Enqueue(new PostSendWebhookRequest(roomId, result.Seq, senderId, finalContent, result.Time, "member"));
 
         return (new SendMessageResponse(result.Seq, result.Time), null);
+    }
+
+    private (SendMessageResponse? Response, SendRejection? Rejection) Overloaded(string transport)
+    {
+        metrics.Rejection(transport, "overloaded", "send");
+        return (null, new SendRejection("stream_unavailable"));
     }
 }

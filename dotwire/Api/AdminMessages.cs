@@ -37,6 +37,7 @@ public static partial class Admin
             IOptions<NatsOptions> natsOptions,
             IOptions<WebhooksOptions> webhooksOptions,
             DotwireMetrics metrics,
+            PublishFailureLog publishFailures,
             ILoggerFactory loggerFactory) =>
         {
             var logger = AdminLogger(loggerFactory);
@@ -76,9 +77,14 @@ public static partial class Admin
                 published = await MessagePublisher.PublishDurableAsync(
                     roomId, senderId, plaintext, cipher, committer, natsOptions.Value, metrics, http.RequestAborted);
             }
+            catch (PublishOverloadedException)
+            {
+                metrics.Rejection("rest", "overloaded", "inject");
+                return ApiResults.StreamUnavailable();
+            }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                logger.LogError("JetStream publish failed for injected message in room {RoomId}: {Error}", roomId, ex.Message);
+                publishFailures.Failed(roomId, ex, injected: true);
                 return ApiResults.StreamUnavailable();
             }
 

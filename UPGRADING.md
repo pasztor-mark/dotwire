@@ -1,3 +1,12 @@
+# v0.7.3
+
+| Area | Behavior | What to do |
+|---|---|---|
+| Hub `Send` errors | On the published (Native AOT) image, a refused hub `Send` reached the client as `An unexpected error occurred invoking 'Send' on the server.` instead of its code. It now carries the code (`Forbidden`, `stream_unavailable`, and the rest), so `toDotwireHubError` maps it. | Nothing. |
+| SignalR failure logging | SignalR's per-failure Error log (a full stack trace, about 2.8 KB, for every failed hub invocation including every refused send) is off by default. One line per real failure replaces it: method, exception type and message, no stack trace. Refusals with a `HubException` code are not logged. | Set `Logging__LogLevel__Microsoft.AspNetCore.SignalR.Internal.DefaultHubDispatcher` (for example to `Error`) to get SignalR's own log back. |
+| Overloaded publish path | A node now refuses a send with `stream_unavailable` (HTTP 503, `Retry-After: 1`) when its oldest unacknowledged JetStream publish is older than `Nats__Publish__LatencyTargetMs` (default `1000`, `0` disables). The refusal comes before the presend webhook runs and before anything is sent to NATS, and records `dotwire.rejections` with `reason=overloaded`. | Make sure clients retry `stream_unavailable` with the same idempotency key. |
+| Publish failure logging | A failed JetStream publish no longer logs one Error line each. One Error line per 10 s carries the count of failures, the latest room, the kind (`send` or `inject`), and the exception type and message. | Alert on `dotwire.jetstream.publish.duration` with `outcome=error` (or `dotwire.message.send.duration` with `outcome=unavailable`) instead of on line volume. |
+
 # v0.7.2
 
 An upgraded server refuses 0.7.1 and older clients on hub and SSE connects until they are upgraded or `Auth__AllowTokenConnects=true` is set.

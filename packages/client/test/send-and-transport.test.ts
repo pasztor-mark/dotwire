@@ -87,6 +87,27 @@ test('rate limiting (429) maps to DotwireClientError with retryAfterMs', async (
   );
 });
 
+test('stream unavailable (503) maps to Unavailable with retryAfterMs', async (t) => {
+  const { client } = createTestClient();
+
+  t.mock.method(globalThis, 'fetch', async () =>
+    new Response(JSON.stringify({ error: 'stream_unavailable' }), {
+      status: 503,
+      headers: { 'Retry-After': '1' }
+    })
+  );
+
+  await assert.rejects(
+    () => client.sendMessage(ROOM_ID, 'x'),
+    (err: unknown) => {
+      const e = err as { kind: string; retryAfterMs?: number };
+      assert.equal(e.kind, 'Unavailable');
+      assert.equal(e.retryAfterMs, 1000);
+      return true;
+    }
+  );
+});
+
 test('default transport requests websockets with skipNegotiation', () => {
   const { lastFactoryOptions } = createTestClient();
   assert.equal(lastFactoryOptions?.transport, HttpTransportType.WebSockets);

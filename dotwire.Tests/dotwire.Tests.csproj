@@ -26,6 +26,8 @@
         <None Include="Fixtures\pq-vectors.*.json" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
+    <ItemGroup><RuntimeHostConfigurationOption Include="Microsoft.AspNetCore.SignalR.Hub.IsCustomAwaitableSupported" Value="false" /></ItemGroup>
+
     <ItemGroup>
       <ProjectReference Include="..\dotwire\dotwire.csproj" />
       <ProjectReference Include="..\Dotwire.Host\Dotwire.Host.csproj" />

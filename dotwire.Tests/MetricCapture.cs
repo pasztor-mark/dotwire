@@ -61,6 +61,12 @@ public sealed class MetricCapture : IDisposable
                 .ToList();
     }
 
+    public double Last(string instrument, params (string Key, string Value)[] tags) =>
+        Observe(instrument)
+            .Where(m => tags.All(t => m.Tags.TryGetValue(t.Key, out var v) && Equals(v?.ToString(), t.Value)))
+            .Select(m => m.Value)
+            .LastOrDefault();
+
     public void Dispose() => _listener.Dispose();
 }
 

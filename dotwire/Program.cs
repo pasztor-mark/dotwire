@@ -68,6 +68,7 @@ StartupRefusal.Guard(bootLoggers, () =>
 {
     WebhookUrlRules.Validate(webhooksOptions, builder.Environment.IsDevelopment());
     AuthLookupRules.Validate(dotwireOptions);
+    PublishRules.Validate(natsOptions);
     CompressionRules.Validate(
         builder.Configuration.GetSection(CompressionOptions.SectionName).Get<CompressionOptions>() ?? new CompressionOptions(),
         natsOptions);
@@ -173,12 +174,14 @@ builder.Services.AddCors(options =>
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.TypeInfoResolverChain.Insert(0, DotwireJsonContext.Default));
 
+builder.Services.AddSingleton<HubExceptionUnwrapFilter>();
 builder.Services.AddSingleton<HubRateLimitFilter>();
 builder.Services.AddSignalR(options =>
 {
     options.EnableDetailedErrors = false;
     options.KeepAliveInterval = TimeSpan.FromSeconds(30);
     options.ClientTimeoutInterval = TimeSpan.FromSeconds(60);
+    options.AddFilter<HubExceptionUnwrapFilter>();
     options.AddFilter<HubRateLimitFilter>();
 }).AddJsonProtocol(options =>
 {
@@ -263,7 +266,10 @@ foreach (var stream in new[] { JetStreamGroupCommitter.Rooms, JetStreamGroupComm
             sp.GetRequiredService<ILoggerFactory>().CreateLogger("Dotwire.Nats.GroupCommit"),
             sp.GetRequiredService<IOptions<NatsOptions>>().Value.GroupCommit.Enabled,
             stream,
-            connection.Opts.RequestTimeout);
+            connection.Opts.RequestTimeout,
+            stream == JetStreamGroupCommitter.Rooms
+                ? TimeSpan.FromMilliseconds(sp.GetRequiredService<IOptions<NatsOptions>>().Value.Publish.LatencyTargetMs)
+                : TimeSpan.Zero);
     });
 builder.Services.AddSingleton<RoomsStreamCache>();
 
@@ -286,6 +292,7 @@ builder.Services.AddHttpClient(PresendWebhookClient.HttpClientName, client =>
     });
 builder.Services.AddSingleton<PresendWebhookClient>();
 builder.Services.AddSingleton<SendRateLimiter>();
+builder.Services.AddSingleton<PublishFailureLog>();
 builder.Services.AddSingleton<MessageSend>();
 builder.Services.AddSingleton<PostSendWebhookService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<PostSendWebhookService>());

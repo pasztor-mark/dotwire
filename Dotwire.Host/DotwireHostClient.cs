@@ -136,7 +136,7 @@ public sealed partial class DotwireHostClient : IDotwireHostClient
         }
 
         TimeSpan? retryAfter = null;
-        if (response.StatusCode == HttpStatusCode.TooManyRequests && response.Headers.RetryAfter is { } ra)
+        if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable && response.Headers.RetryAfter is { } ra)
         {
             retryAfter = ra.Delta ?? (ra.Date is { } date ? date - DateTimeOffset.UtcNow : null);
         }

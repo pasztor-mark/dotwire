@@ -157,6 +157,28 @@ public class ComposeFileTests
     }
 
     [Fact]
+    public void PublishLatencyKey_PassedThroughOnEveryDotwireService()
+    {
+        const string entry = "Nats__Publish__LatencyTargetMs: \"${Nats__Publish__LatencyTargetMs:-1000}\"";
+
+        foreach (var file in new[] { "compose.yaml", "compose.multinode.yaml" })
+        {
+            var lines = File.ReadAllLines(Path.Combine(RepoRoot(), file));
+            var services = lines.Count(l => l.Contains("Dotwire__Encryption__ActiveKeyId:"));
+
+            Assert.True(services >= 1, $"{file} has no dotwire service");
+            Assert.Equal(services, lines.Count(l => l.Contains(entry)));
+        }
+    }
+
+    [Fact]
+    public void EnvExample_ListsPublishLatencyKey()
+    {
+        var lines = File.ReadAllLines(Path.Combine(RepoRoot(), ".env.example"));
+        Assert.Contains(lines, l => l.StartsWith("# Nats__Publish__LatencyTargetMs=1000"));
+    }
+
+    [Fact]
     public void EnvExample_ListsGroupCommitKey()
     {
         var lines = File.ReadAllLines(Path.Combine(RepoRoot(), ".env.example"));
