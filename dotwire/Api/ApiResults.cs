@@ -44,7 +44,7 @@ public static class ApiResults
         Error(StatusCodes.Status503ServiceUnavailable, "notice_unavailable");
 
     public static IResult StreamUnavailable() =>
-        Error(StatusCodes.Status503ServiceUnavailable, "stream_unavailable");
+        new RetryAfterResult(Error(StatusCodes.Status503ServiceUnavailable, "stream_unavailable"), 1);
 
     private static IResult Error(int statusCode, string code, string? reason = null) =>
         Results.Json(new ApiErrorResponse(code, reason), DotwireJsonContext.Default.ApiErrorResponse, statusCode: statusCode);

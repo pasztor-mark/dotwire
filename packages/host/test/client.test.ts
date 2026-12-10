@@ -231,6 +231,16 @@ test('sendAsUser surfaces a 429 as RateLimited with retryAfterMs and does not re
   assert.equal(calls[0].headers['idempotency-key'] ?? calls[0].headers['Idempotency-Key'], 'k1');
 });
 
+test('sendAsUser surfaces a 503 stream_unavailable as Unavailable with retryAfterMs and does not retry', async () => {
+  const { fetchImpl, calls } = createFakeFetch(() => jsonRes(503, { error: 'stream_unavailable' }, { 'retry-after': '1' }));
+  const client = new DotwireHostClient(baseConfig({ fetch: fetchImpl }));
+  await assert.rejects(
+    () => client.sendAsUser('11111111-1111-4111-8111-111111111111', 'dave', 'hi'),
+    (err: unknown) => err instanceof DotwireApiError && err.kind === 'Unavailable' && err.status === 503 && err.retryAfterMs === 1000
+  );
+  assert.equal(calls.length, 1);
+});
+
 test('local presend hook can reject before any network call', async () => {
   const { fetchImpl, calls } = createFakeFetch(() => {
     throw new Error('should not reach the network');

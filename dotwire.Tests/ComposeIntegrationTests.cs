@@ -573,6 +573,24 @@ public class ComposeIntegrationTests : IClassFixture<WebApplicationFactory<Progr
     }
 
     [Fact]
+    public async Task SignalR_Send_WhenNotSubscribed_CarriesTheForbiddenCode()
+    {
+        var roomId = Guid.NewGuid();
+        var sub = $"it-user-{Guid.NewGuid():N}";
+        await SeedUserAsync(sub, "member", roomId);
+
+        var token = TestTokens.Mint(sub);
+        await using var connection = BuildHubConnection(token);
+        await connection.StartAsync(TestContext.Current.CancellationToken);
+
+        var ex = await Assert.ThrowsAsync<HubException>(() =>
+            connection.InvokeAsync<SendMessageResponse>("Send", roomId, "hi", null, TestContext.Current.CancellationToken));
+        Assert.Contains("HubException: Forbidden", ex.Message);
+
+        await connection.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
     public async Task History_WhenNonMember_Is403()
     {
         var roomId = Guid.NewGuid();

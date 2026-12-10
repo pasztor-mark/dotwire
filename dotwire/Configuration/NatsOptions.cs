@@ -67,6 +67,8 @@ public sealed class NatsOptions
 
     public GroupCommitSection GroupCommit { get; set; } = new();
 
+    public PublishSection Publish { get; set; } = new();
+
     public string AccessLogStream { get; set; } = "ACCESS";
 
     public string AccessLogSubject { get; set; } = "dotwire.access";
@@ -94,6 +96,11 @@ public sealed class AuditWriterSection
 public sealed class GroupCommitSection
 {
     public bool Enabled { get; set; }
+}
+
+public sealed class PublishSection
+{
+    public int LatencyTargetMs { get; set; } = 1000;
 }
 
 public sealed class AccessLogWriterSection

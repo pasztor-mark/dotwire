@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using Dotwire.Api;
 using Dotwire.Configuration;
@@ -6,6 +5,7 @@ using Dotwire.Data;
 using Microsoft.Extensions.Options;
 using NATS.Client.JetStream;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace Dotwire.Nats;
 
@@ -81,7 +81,7 @@ public sealed class PostgresWriterService(
 
         try
         {
-            await InsertAsync(rows.Select(r => (r.Message, r.Seq)).ToList(), ct);
+            await InsertAsync(writeDataSource, rows.Select(r => (r.Message, r.Seq)).ToList(), ct);
         }
         catch (PostgresException ex) when (IsPermanent(ex) && rows.Count > 1)
         {
@@ -90,7 +90,7 @@ public sealed class PostgresWriterService(
             {
                 try
                 {
-                    await InsertAsync([(row.Message, row.Seq)], ct);
+                    await InsertAsync(writeDataSource, [(row.Message, row.Seq)], ct);
                 }
                 catch (PostgresException single) when (IsPermanent(single))
                 {
@@ -138,31 +138,37 @@ public sealed class PostgresWriterService(
     internal static bool IsPermanent(PostgresException ex) =>
         ex.SqlState.StartsWith("22", StringComparison.Ordinal) || ex.SqlState.StartsWith("23", StringComparison.Ordinal);
 
-    private async Task InsertAsync(List<(RoomMessage Message, long Seq)> rows, CancellationToken ct)
-    {
-        var sql = new StringBuilder(
-            "INSERT INTO messages (room_id, time, seq, sender_id, key_id, content) VALUES ");
-        await using var conn = await writeDataSource.OpenConnectionAsync(ct);
-        await using var cmd = new NpgsqlCommand { Connection = conn };
+    internal const string InsertSql =
+        "INSERT INTO messages (room_id, time, seq, sender_id, key_id, content) SELECT * FROM unnest($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING";
 
+    internal static async Task InsertAsync(
+        NpgsqlDataSource dataSource, IReadOnlyList<(RoomMessage Message, long Seq)> rows, CancellationToken ct)
+    {
+        var roomIds = new Guid[rows.Count];
+        var times = new DateTime[rows.Count];
+        var seqs = new long[rows.Count];
+        var senders = new string[rows.Count];
+        var keyIds = new string[rows.Count];
+        var contents = new byte[rows.Count][];
         for (var i = 0; i < rows.Count; i++)
         {
             var (message, seq) = rows[i];
-            var time = message.Time.Year >= 2020 ? message.Time.UtcDateTime : DateTime.UtcNow;
-
-            var p = i * 6;
-            if (i > 0) sql.Append(", ");
-            sql.Append($"(${p + 1}, ${p + 2}, ${p + 3}, ${p + 4}, ${p + 5}, ${p + 6})");
-            cmd.Parameters.AddWithValue(message.RoomId);
-            cmd.Parameters.AddWithValue(time);
-            cmd.Parameters.AddWithValue(seq);
-            cmd.Parameters.AddWithValue(message.SenderId);
-            cmd.Parameters.AddWithValue(message.KeyId);
-            cmd.Parameters.AddWithValue(message.Content);
+            roomIds[i] = message.RoomId;
+            times[i] = message.Time.Year >= 2020 ? message.Time.UtcDateTime : DateTime.UtcNow;
+            seqs[i] = seq;
+            senders[i] = message.SenderId;
+            keyIds[i] = message.KeyId;
+            contents[i] = message.Content;
         }
 
-        sql.Append(" ON CONFLICT DO NOTHING");
-        cmd.CommandText = sql.ToString();
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd = new NpgsqlCommand(InsertSql, conn);
+        cmd.Parameters.Add(new NpgsqlParameter<Guid[]>{ TypedValue = roomIds, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid });
+        cmd.Parameters.Add(new NpgsqlParameter<DateTime[]>{ TypedValue = times, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.TimestampTz });
+        cmd.Parameters.Add(new NpgsqlParameter<long[]>{ TypedValue = seqs, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Bigint });
+        cmd.Parameters.Add(new NpgsqlParameter<string[]>{ TypedValue = senders, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text });
+        cmd.Parameters.Add(new NpgsqlParameter<string[]>{ TypedValue = keyIds, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text });
+        cmd.Parameters.Add(new NpgsqlParameter<byte[][]>{ TypedValue = contents, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Bytea });
         await cmd.ExecuteNonQueryAsync(ct);
     }
 

@@ -21,6 +21,7 @@ The gateway validates an incoming send, then publishes it to a per-room subject
 the client is told "sent" the moment JetStream confirms durable receipt, not when the message
 lands in Postgres. SignalR fanout consumes off NATS immediately and independently; a durable
 consumer batch-inserts messages into Postgres behind that ack path, on its own schedule.
+The writer inserts each batch with one `unnest`-based statement and `ON CONFLICT DO NOTHING`.
 
 WHY: this decouples send latency from Postgres entirely. Postgres batching never sits in the
 critical path of an ack, and Postgres downtime does not stop chat — messages keep flowing
@@ -32,6 +33,8 @@ current. (The history endpoint hides most of that lag by topping its page up fro
 JetStream tail — see "Read path.")
 
 **Group commit (opt-in).** With `Nats__GroupCommit__Enabled=true` (default `false`), concurrent publishes for message sends and access-log events are sent as one atomic JetStream batch, which NATS flushes once; a lone message is published as before, and audit events and erasure notices are never batched. The option is useful only when NATS runs with `jetstream { sync_interval: always }`, which makes NATS flush every write to disk before it acknowledges. Without group commit that caps a stream at the disk's fsync rate. It needs NATS 2.15.3 or later and the same value on every node; a mismatch falls back to single publishes and logs a warning. NATS batch limits must stay at their defaults, which allow at least 256 messages per batch.
+
+**Overload gate.** A node refuses a send with `stream_unavailable` (HTTP 503, `Retry-After: 1`) when its oldest unacknowledged room-message publish is older than `Nats__Publish__LatencyTargetMs` (default `1000`, `0` disables). The check runs in `MessageSend` after content, sender and idempotency-key validation and before the presend webhook, and the committer enforces it again at publish time; access-log publishes are not gated.
 
 **Ordering token:** the JetStream stream sequence, monotonic within a room (each room has its
 own subject on the stream, so ordering is per-room, not global). **Gap-fill contract:** a

@@ -5,6 +5,7 @@ namespace Dotwire.Configuration;
 public static class LogSwitches
 {
     public const string AspNetCoreCategory = "Microsoft.AspNetCore";
+    public const string HubDispatcherCategory = "Microsoft.AspNetCore.SignalR.Internal.DefaultHubDispatcher";
     public const string RequestUrlCategory = "Microsoft.AspNetCore.Hosting.Diagnostics";
 
     public static void Apply(ILoggingBuilder logging, DotwireOptions options, IConfiguration configuration)
@@ -19,6 +20,9 @@ public static class LogSwitches
 
         if (configuration[$"Logging:LogLevel:{AspNetCoreCategory}"] is null)
             logging.AddFilter(AspNetCoreCategory, LogLevel.Warning);
+
+        if (configuration[$"Logging:LogLevel:{HubDispatcherCategory}"] is null)
+            logging.AddFilter(HubDispatcherCategory, LogLevel.None);
 
         NeverLogRequestUrls(logging);
 

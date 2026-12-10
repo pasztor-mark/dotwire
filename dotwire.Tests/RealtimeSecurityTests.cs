@@ -10,12 +10,14 @@ using System.Threading.Channels;
 using Dotwire.Api;
 using Dotwire.Configuration;
 using Dotwire.Crypto;
+using Dotwire.Nats;
 using Dotwire.Realtime;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using NATS.Client.Core;
@@ -164,6 +166,36 @@ public class RealtimeSecurityTests(WebApplicationFactory<Program> factory)
         Assert.Contains("Forbidden", ex.Message);
         Assert.Equal(2, store.CombinedChecks);
         Assert.Empty(app.Services.GetRequiredService<RoomInterestManager>().LiveSubscriptions());
+    }
+
+    [Fact]
+    public async Task HubSend_WhenPublishIsOverTarget_IsStreamUnavailableWithoutPresend()
+    {
+        var room = Guid.NewGuid();
+        var (nats, js, _) = JetStreamFakes.Create();
+        var app = HubSendApp(MemberStore(room), configure: b =>
+        {
+            b.UseSetting("Dotwire:Webhooks:Presend:Url", "http://127.0.0.1:1/presend");
+            b.UseSetting("Dotwire:Webhooks:Secret", TestWebhooks.Secret);
+            b.ConfigureServices(s => s.AddKeyedSingleton(JetStreamGroupCommitter.Rooms, (sp, _) =>
+                new JetStreamGroupCommitter(nats, js, sp.GetRequiredService<DotwireMetrics>(),
+                    NullLogger.Instance, false, JetStreamGroupCommitter.Rooms, TimeSpan.FromSeconds(5),
+                    TimeSpan.FromMilliseconds(80))));
+        });
+        using var capture = new MetricCapture(app.Services.GetRequiredService<IMeterFactory>());
+        var committer = app.Services.GetRequiredKeyedService<JetStreamGroupCommitter>(JetStreamGroupCommitter.Rooms);
+        _ = committer.PublishAsync("room.x", [1], null, Ct);
+        await Task.Delay(150, Ct);
+
+        await using var connection = await Subscribed(app, room);
+        var ex = await Assert.ThrowsAsync<HubException>(() =>
+            connection.InvokeAsync<SendMessageResponse>("Send", room, "hi", null, Ct));
+
+        Assert.Contains("stream_unavailable", ex.Message);
+        Assert.DoesNotContain("presend_unavailable", ex.Message);
+        Assert.Equal(1,
+            capture.Sum("dotwire.rejections", ("transport", "hub"), ("reason", "overloaded"),
+                ("operation", "send")));
     }
 
     [Fact]
@@ -565,6 +597,75 @@ public class RealtimeUnitSecurityTests
         public void Subscribe(Guid roomId)
         {
         }
+    }
+
+    private sealed class CapturingLogger(List<(LogLevel Level, string Message, Exception? Exception)> entries)
+        : ILogger<HubExceptionUnwrapFilter>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) =>
+            entries.Add((logLevel, formatter(state, exception), exception));
+    }
+
+    private static (HubExceptionUnwrapFilter Filter, List<(LogLevel Level, string Message, Exception? Exception)> Log)
+        UnwrapFilter()
+    {
+        var log = new List<(LogLevel Level, string Message, Exception? Exception)>();
+        return (new HubExceptionUnwrapFilter(new CapturingLogger(log)), log);
+    }
+
+    private static HubInvocationContext Invocation() =>
+        new(new FakeCaller("c1", "u1"), new ServiceCollection().BuildServiceProvider(), new DummyHub(),
+            typeof(DummyHub).GetMethod(nameof(DummyHub.Subscribe))!, [Guid.NewGuid()]);
+
+    [Fact]
+    public async Task HubUnwrap_WrappedHubException_ReachesCallerAsThatHubException()
+    {
+        var (filter, log) = UnwrapFilter();
+        var inner = new HubException("stream_unavailable");
+        var ex = await Assert.ThrowsAsync<HubException>(async () =>
+            await filter.InvokeMethodAsync(Invocation(), _ => throw new TargetInvocationException(inner)));
+        Assert.Same(inner, ex);
+        Assert.Empty(log);
+    }
+
+    [Fact]
+    public async Task HubUnwrap_PlainHubException_PassesThroughUnlogged()
+    {
+        var (filter, log) = UnwrapFilter();
+        var thrown = new HubException("RateLimited");
+        var ex = await Assert.ThrowsAsync<HubException>(async () =>
+            await filter.InvokeMethodAsync(Invocation(), _ => throw thrown));
+        Assert.Same(thrown, ex);
+        Assert.Empty(log);
+    }
+
+    [Fact]
+    public async Task HubUnwrap_WrappedOtherException_IsUnwrappedAndLoggedOnce()
+    {
+        var (filter, log) = UnwrapFilter();
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await filter.InvokeMethodAsync(Invocation(),
+                _ => throw new TargetInvocationException(new InvalidOperationException("boom"))));
+        var entry = Assert.Single(log);
+        Assert.Equal(LogLevel.Error, entry.Level);
+        Assert.Contains("Subscribe", entry.Message);
+        Assert.Contains("InvalidOperationException", entry.Message);
+        Assert.Contains("boom", entry.Message);
+        Assert.Null(entry.Exception);
+    }
+
+    [Fact]
+    public async Task HubUnwrap_Cancellation_IsNotLogged()
+    {
+        var (filter, log) = UnwrapFilter();
+        await Assert.ThrowsAsync<OperationCanceledException>(async () =>
+            await filter.InvokeMethodAsync(Invocation(), _ => throw new OperationCanceledException()));
+        Assert.Empty(log);
     }
 
     [Fact]

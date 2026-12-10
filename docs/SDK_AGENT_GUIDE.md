@@ -80,6 +80,10 @@ Use [`packages/react/README.md`](../packages/react/README.md) for `DotwireProvid
 
 Treat a participant list and `usePresence(roomId).present` differently: the first is current room membership; the second is live connection activity. Refresh the participant list after the host changes membership or when opening the room.
 
+## Retrying `stream_unavailable`
+
+A send can fail with `stream_unavailable` (HTTP 503, `Retry-After: 1`) when the node is overloaded or NATS is slow. Retry it after `retryAfterMs` (JS) or `RetryAfter` (.NET), with the same `Idempotency-Key`. When `retryAfterMs` / `RetryAfter` is absent (hub sends never carry it), wait about 1 s plus a little random jitter first: a refused send was never published, but one that timed out inside NATS may have been stored, and the key keeps a retry from duplicating it.
+
 ## Access and ownership checks
 
 - Keep the signing private key and `Dotwire.Host` / `@dotwire/host` on the backend.

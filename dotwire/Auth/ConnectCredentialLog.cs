@@ -1,12 +1,14 @@
+using Dotwire.Configuration;
+
 namespace Dotwire.Auth;
 
 public sealed class ConnectCredentialLog(ILogger<ConnectCredentialLog> logger, TimeProvider time)
 {
     private static readonly TimeSpan Window = TimeSpan.FromSeconds(60);
 
-    private readonly Throttle _refused = new(1);
-    private readonly Throttle _accepted = new(1);
-    private readonly Throttle _ticketRefused = new(4);
+    private readonly LogThrottle _refused = new(1, Window);
+    private readonly LogThrottle _accepted = new(1, Window);
+    private readonly LogThrottle _ticketRefused = new(4, Window);
 
     public void TokenRefused()
     {
@@ -38,26 +40,5 @@ public sealed class ConnectCredentialLog(ILogger<ConnectCredentialLog> logger, T
             logger.LogWarning(
                 "{Count} connections were refused in the last minute because their connect ticket was not accepted: {Invalid} invalid, {Expired} expired, {Replayed} replayed, {StoreFull} refused because the used-ticket store was full. Invalid tickets on multinode usually mean Auth:TicketSecret differs between gateways.",
                 counts[0] + counts[1] + counts[2] + counts[3], counts[0], counts[1], counts[2], counts[3]);
-    }
-
-    private sealed class Throttle(int slots)
-    {
-        private readonly Lock _gate = new();
-        private readonly long[] _counts = new long[slots];
-        private DateTimeOffset? _windowStart;
-
-        public long[]? Record(DateTimeOffset now, int slot)
-        {
-            lock (_gate)
-            {
-                _counts[slot]++;
-                if (_windowStart is { } start && now - start < Window)
-                    return null;
-                var counts = (long[])_counts.Clone();
-                Array.Clear(_counts);
-                _windowStart = now;
-                return counts;
-            }
-        }
     }
 }

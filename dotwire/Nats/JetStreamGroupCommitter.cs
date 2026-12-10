@@ -7,15 +7,39 @@ using NATS.Client.JetStream.Models;
 
 namespace Dotwire.Nats;
 
-public sealed class JetStreamGroupCommitter(
-    INatsConnection nats,
-    INatsJSContext js,
-    DotwireMetrics metrics,
-    ILogger logger,
-    bool enabled,
-    string stream,
-    TimeSpan timeout)
+public sealed class JetStreamGroupCommitter
 {
+    private readonly INatsConnection nats;
+    private readonly INatsJSContext js;
+    private readonly DotwireMetrics metrics;
+    private readonly ILogger logger;
+    private readonly bool enabled;
+    private readonly string stream;
+    private readonly TimeSpan timeout;
+    private readonly TimeSpan latencyTarget;
+
+    public JetStreamGroupCommitter(
+        INatsConnection nats,
+        INatsJSContext js,
+        DotwireMetrics metrics,
+        ILogger logger,
+        bool enabled,
+        string stream,
+        TimeSpan timeout,
+        TimeSpan latencyTarget = default)
+    {
+        this.nats = nats;
+        this.js = js;
+        this.metrics = metrics;
+        this.logger = logger;
+        this.enabled = enabled;
+        this.stream = stream;
+        this.timeout = timeout;
+        this.latencyTarget = latencyTarget;
+        if (latencyTarget > TimeSpan.Zero)
+            metrics.ObserveJetStreamPublish(stream, () => InFlight);
+    }
+
     public const string Rooms = "rooms";
     public const string AccessLog = "access_log";
     public const int MaxBatchSize = 256;
@@ -36,8 +60,50 @@ public sealed class JetStreamGroupCommitter(
     private List<Entry>? _tail;
     private bool _inFlight;
     private int _warned;
+    private readonly Queue<long> _admitted = new();
 
-    public Task<PubAckResponse> PublishAsync(string subject, byte[] payload, string? msgId, CancellationToken ct)
+    public bool IsOverloaded
+    {
+        get
+        {
+            if (latencyTarget <= TimeSpan.Zero)
+                return false;
+            lock (_admitted)
+                return _admitted.TryPeek(out var oldest) && Stopwatch.GetElapsedTime(oldest) > latencyTarget;
+        }
+    }
+
+    public int InFlight
+    {
+        get
+        {
+            lock (_admitted)
+                return _admitted.Count;
+        }
+    }
+
+    public async Task<PubAckResponse> PublishAsync(string subject, byte[] payload, string? msgId, CancellationToken ct)
+    {
+        if (latencyTarget <= TimeSpan.Zero)
+            return await PublishCoreAsync(subject, payload, msgId, ct);
+        lock (_admitted)
+        {
+            if (_admitted.TryPeek(out var oldest) && Stopwatch.GetElapsedTime(oldest) > latencyTarget)
+                throw new PublishOverloadedException();
+            _admitted.Enqueue(Stopwatch.GetTimestamp());
+        }
+        try
+        {
+            return await PublishCoreAsync(subject, payload, msgId, ct);
+        }
+        finally
+        {
+            lock (_admitted)
+                _admitted.Dequeue();
+        }
+    }
+
+    private Task<PubAckResponse> PublishCoreAsync(string subject, byte[] payload, string? msgId, CancellationToken ct)
     {
         if (!enabled)
             return PlainAsync(subject, payload, msgId, ct).AsTask();
@@ -249,3 +315,5 @@ public sealed class JetStreamGroupCommitter(
             ? new TimeoutException("JetStream publish timed out")
             : ex;
 }
+
+public sealed class PublishOverloadedException() : Exception("JetStream publish is over its latency target");

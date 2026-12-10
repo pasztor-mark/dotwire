@@ -75,6 +75,15 @@ public class ApiResultsTests
     }
 
     [Fact]
+    public async Task StreamUnavailable_Is503WithRetryAfterOne()
+    {
+        var (status, retryAfter, body) = await ExecuteAsync(ApiResults.StreamUnavailable());
+        Assert.Equal(503, status);
+        Assert.Equal("stream_unavailable", body.RootElement.GetProperty("error").GetString());
+        Assert.Equal("1", retryAfter);
+    }
+
+    [Fact]
     public async Task PresendUnavailable_Is503WithCode()
     {
         var (status, _, body) = await ExecuteAsync(ApiResults.PresendUnavailable());

@@ -34,13 +34,13 @@ public class JetStreamGroupCommitterTests
         public void Dispose() => Capture.Dispose();
     }
 
-    private static Harness New(bool enabled = true, TimeSpan? timeout = null)
+    private static Harness New(bool enabled = true, TimeSpan? timeout = null, TimeSpan? latencyTarget = null)
     {
         var (nats, js, recorder) = JetStreamFakes.Create();
         var (metrics, scope) = TestMetrics.Create();
         var capture = new MetricCapture(scope);
         var logger = new CountingLogger();
-        var committer = new JetStreamGroupCommitter(nats, js, metrics, logger, enabled, JetStreamGroupCommitter.Rooms, timeout ?? TimeSpan.FromSeconds(5));
+        var committer = new JetStreamGroupCommitter(nats, js, metrics, logger, enabled, JetStreamGroupCommitter.Rooms, timeout ?? TimeSpan.FromSeconds(5), latencyTarget ?? default);
         return new Harness(committer, recorder, capture, logger);
     }
 
@@ -379,5 +379,105 @@ public class JetStreamGroupCommitterTests
             }
         }
         Assert.Null(open);
+    }
+
+    [Fact]
+    public async Task PublishDurable_WhenGateRefuses_RecordsNoPublishError()
+    {
+        using var h = New(latencyTarget: TimeSpan.FromMilliseconds(80));
+        var (metrics, scope) = TestMetrics.Create();
+        using var capture = new MetricCapture(scope);
+        var options = new Dotwire.Configuration.EncryptionOptions { ActiveKeyId = "k1" };
+        options.Keys["k1"] = Convert.ToBase64String(new byte[32]);
+        var cipher = new Dotwire.Crypto.MessageCipher(Microsoft.Extensions.Options.Options.Create(options));
+        _ = h.Committer.PublishAsync("room.a", P, null, Ct);
+        await Task.Delay(150, Ct);
+
+        await Assert.ThrowsAsync<PublishOverloadedException>(() => Dotwire.Api.MessagePublisher.PublishDurableAsync(
+            Guid.NewGuid(), "u1", P, cipher, h.Committer, new Dotwire.Configuration.NatsOptions(), metrics, Ct));
+
+        Assert.Equal(0, capture.Count("dotwire.jetstream.publish.duration"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Gate_RefusesWhileOldestPublishIsOverTarget_ThenRecovers(bool enabled)
+    {
+        using var h = New(enabled, latencyTarget: TimeSpan.FromMilliseconds(80));
+        var release = new TaskCompletionSource<PubAckResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        h.Fake.Js = (_, n, _) => Interlocked.Increment(ref calls) == 1 ? new ValueTask<PubAckResponse>(release.Task) : Ack((ulong)n);
+
+        var stuck = h.Committer.PublishAsync("room.a", P, null, Ct);
+        Assert.False(h.Committer.IsOverloaded);
+        await Task.Delay(150, Ct);
+        Assert.True(h.Committer.IsOverloaded);
+        Assert.Equal(1, h.Committer.InFlight);
+        var before = calls;
+        await Assert.ThrowsAsync<PublishOverloadedException>(() => h.Committer.PublishAsync("room.a", P, null, Ct));
+        Assert.Equal(before, calls);
+
+        release.SetResult(new PubAckResponse { Stream = "ROOMS", Seq = 1 });
+        await stuck;
+        Assert.False(h.Committer.IsOverloaded);
+        Assert.Null((await h.Committer.PublishAsync("room.a", P, null, Ct)).Error);
+    }
+
+    [Fact]
+    public async Task Gate_AdmitsAgainAfterTheStuckPublishFails()
+    {
+        using var h = New(enabled: false, latencyTarget: TimeSpan.FromMilliseconds(80));
+        var release = new TaskCompletionSource<PubAckResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        h.Fake.Js = (_, n, _) => Interlocked.Increment(ref calls) == 1 ? new ValueTask<PubAckResponse>(release.Task) : Ack((ulong)n);
+
+        var stuck = h.Committer.PublishAsync("room.a", P, null, Ct);
+        await Task.Delay(150, Ct);
+        release.SetException(new TimeoutException("no response"));
+        await Assert.ThrowsAsync<TimeoutException>(() => stuck);
+        Assert.Equal(0, h.Committer.InFlight);
+        Assert.Null((await h.Committer.PublishAsync("room.a", P, null, Ct)).Error);
+    }
+
+    [Fact]
+    public async Task Gate_CancelledPublishFreesItsSlot()
+    {
+        using var h = New(enabled: false, latencyTarget: TimeSpan.FromMilliseconds(80));
+        using var cts = new CancellationTokenSource();
+        h.Fake.Js = async (_, _, token) => { await Task.Delay(Timeout.Infinite, token); return new PubAckResponse(); };
+
+        var stuck = h.Committer.PublishAsync("room.a", P, null, cts.Token);
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stuck);
+        Assert.Equal(0, h.Committer.InFlight);
+    }
+
+    [Fact]
+    public async Task Gate_Off_NeverRefuses()
+    {
+        using var h = New(enabled: false);
+        var release = new TaskCompletionSource<PubAckResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Fake.Js = (_, _, _) => new ValueTask<PubAckResponse>(release.Task);
+
+        var first = h.Committer.PublishAsync("room.a", P, null, Ct);
+        await Task.Delay(150, Ct);
+        var second = h.Committer.PublishAsync("room.a", P, null, Ct);
+        Assert.False(h.Committer.IsOverloaded);
+        Assert.Equal(0, h.Committer.InFlight);
+        release.SetResult(new PubAckResponse { Stream = "ROOMS", Seq = 1 });
+        await Task.WhenAll(first, second);
+    }
+
+    [Fact]
+    public async Task Gate_ReportsInFlightGauge()
+    {
+        using var h = New(enabled: false, latencyTarget: TimeSpan.FromSeconds(1));
+        var release = new TaskCompletionSource<PubAckResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Fake.Js = (_, _, _) => new ValueTask<PubAckResponse>(release.Task);
+        var pending = h.Committer.PublishAsync("room.a", P, null, Ct);
+        Assert.Equal(1, h.Capture.Last("dotwire.jetstream.publish.in_flight", ("stream", "rooms")));
+        release.SetResult(new PubAckResponse { Stream = "ROOMS", Seq = 1 });
+        await pending;
     }
 }

@@ -70,6 +70,10 @@ public static class MessagePublisher
         {
             ack = await committer.PublishAsync($"{natsOptions.RoomSubjectPrefix}{roomId}", payload, msgId, ct);
         }
+        catch (PublishOverloadedException)
+        {
+            throw;
+        }
         catch
         {
             metrics.JetStreamPublish("error", Stopwatch.GetElapsedTime(started));
