@@ -172,7 +172,7 @@ echo "Auth__Keys__dev=\"$(awk '{printf "%s\\n",$0}' dev-jwt.pub)\"" >> .env
 docker compose up -d --build
 ```
 
-Omit `--build` to run the published image, `ghcr.io/pasztor-mark/dotwire:<version>` (`linux/amd64` and `linux/arm64`; set `DOTWIRE_VERSION`, default `0.7.2`).
+Omit `--build` to run the published image, `ghcr.io/pasztor-mark/dotwire:<version>` (`linux/amd64` and `linux/arm64`; set `DOTWIRE_VERSION`, default `0.7.3`).
 
 The compose stacks run in `Development` and publish plain HTTP on `127.0.0.1` only. Production runs dotwire's own TLS (see [TLS and post-quantum](#tls-and-post-quantum)); `compose.tls.yaml` is the reference overlay. Before exposing dotwire, set `Cors:AllowedOrigins` and `AllowedHosts` to your real origins and host names, keep `ConnectionStrings:PostgresMigrator` on the migrating node only, and for `compose.multinode.yaml` set `NATS_USER`, `NATS_PASSWORD`, `POSTGRES_REPLICATION_PASSWORD`, `HAPROXY_STATS_PASSWORD` and `Auth__TicketSecret` in `.env` (the dev cluster serves the API on `:8080` and the gateways on `:8081`, so clients set `realtimeUrl: http://localhost:8081`). Connection strings in compose `environment:` are visible through `docker inspect`; in production supply them from your secret store instead. Point the host SDKs at an `https` `baseUrl` outside localhost. See ARCHITECTURE.md, "Deployment posture". Existing pre-0.7.0 dev volumes hold PostgreSQL 17 data; see UPGRADING.md, v0.7.0.
 
