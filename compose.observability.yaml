@@ -1,6 +1,6 @@
 services:
   lgtm:
-    image: grafana/otel-lgtm:0.39.0
+    image: grafana/otel-lgtm:0.41.2
     ports:
       - "127.0.0.1:3000:3000"
     volumes:
